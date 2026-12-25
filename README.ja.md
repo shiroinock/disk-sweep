@@ -57,10 +57,14 @@ disk-sweep overview --depth 1 --human     # 容量の内訳と、計測できな
 disk-sweep scan ~/Library --depth 2       # サイズのツリーと大きいファイル
 disk-sweep candidates --human             # 既知のキャッシュ・ビルド成果物・VM イメージ・保護対象
 disk-sweep projects ~/code --min-idle-days 30   # 放置されたプロジェクトの node_modules など
+disk-sweep projects ~/code --merged-only        # ブランチがマージ済みの worktree だけ
+disk-sweep plan --projects ~/code --project-merged-only --rule project:rust:target
 disk-sweep plan --rule npm-cache --rule xcode-derived-data
 disk-sweep apply --plan /tmp/disk-sweep-123.plan.json        # 試し実行(削除しない)
 disk-sweep apply --plan /tmp/disk-sweep-123.plan.json --yes  # 削除する
 ```
+
+`--merged-only` は、タスクごとに worktree を作る使い方に向いています。終わったと確かめられないもの(未コミットや未追跡のファイルがある、マージされていない、そのブランチでコミットしていない、detached HEAD、`develop` や `release/*` のような使い続けるブランチ、サブモジュールがある)は残し、理由を `excluded` に出します。見分けられるのはマージコミットだけなので、squash や rebase で取り込んだブランチは未マージとして扱います。手元の参照だけを見るため、先に `git fetch` してください。`apply` は削除の直前にもう一度確かめます。cargo が使用中の `target` は `blocked_running` になります。
 
 MCP サーバーとスキルの登録は `disk-sweep setup --yes` で行えます。`disk-sweep skill` でスキルの中身を出力することもできます。
 

@@ -75,10 +75,14 @@ disk-sweep overview --depth 1 --human     # where is the space, and what couldn'
 disk-sweep scan ~/Library --depth 2       # size tree + largest files (indexed)
 disk-sweep candidates --human             # known caches, build outputs, VM images, protected profiles
 disk-sweep projects ~/code --min-idle-days 30   # node_modules / target / .venv in idle projects
+disk-sweep projects ~/code --merged-only        # only worktrees whose branch is already merged
+disk-sweep plan --projects ~/code --project-merged-only --rule project:rust:target
 disk-sweep plan --rule npm-cache --rule xcode-derived-data
 disk-sweep apply --plan /tmp/disk-sweep-123.plan.json        # dry run
 disk-sweep apply --plan /tmp/disk-sweep-123.plan.json --yes  # delete
 ```
+
+`--merged-only` suits worktree-per-task workflows, where age says little about whether a checkout is finished. It keeps anything it cannot prove finished: uncommitted or untracked files, unmerged branches, branches nothing was committed on, detached HEADs, long-lived branches such as `develop` or `release/*`, and repositories with submodules. `excluded` lists what was kept and why. It recognises merge commits only, so squash- and rebase-merged branches count as unmerged, and it reads local refs, so run `git fetch` first. `apply` checks again before deleting. `target` directories in use by a running cargo are reported as `blocked_running`.
 
 ### As an MCP server
 

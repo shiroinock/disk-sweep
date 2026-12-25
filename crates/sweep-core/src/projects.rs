@@ -2,10 +2,13 @@
 //! a marker file identifies the project type, which names the directories that are
 //! safe to delete because the build regenerates them.
 
+use crate::git::{self, GitInfo, MergeState};
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
 use crate::scan::size_of;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -93,6 +96,9 @@ pub struct ProjectArtifact {
     pub project_type: String,
     /// Days since anything at the project's top level (or its git index) changed.
     pub idle_days: u64,
+    /// Whether the checkout's work has landed. Filled in by [`split_merged`]; `None` outside git.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitInfo>,
 }
 
 const SKIP_DIRS: &[&str] = &["Library", ".Trash", ".git", "Applications"];
@@ -170,6 +176,34 @@ fn collect(
     }
 }
 
+/// Lock files cargo holds in `target/[<triple>/]<profile>/` while it runs. Older versions
+/// lock only the first; newer ones hold that one shared and split the work over the others.
+const CARGO_LOCKS: &[&str] = &[".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
+fn cargo_is_building(target: &Path) -> bool {
+    let locked = |dir: &Path| {
+        CARGO_LOCKS.iter().any(|name| {
+            std::fs::File::open(dir.join(name)).is_ok_and(|f| {
+                // Exclusive, so that it also conflicts with shared holders. Closing releases it.
+                let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+            })
+        })
+    };
+    let subdirs = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect::<Vec<_>>()
+    };
+    subdirs(target)
+        .iter()
+        .any(|d| locked(d) || subdirs(d).iter().any(|p| locked(p)))
+}
+
 fn to_candidate(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -> ProjectArtifact {
     let (bytes, _) = size_of(artifact);
     let now = std::time::SystemTime::now()
@@ -191,13 +225,20 @@ fn to_candidate(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -
             login_risk: LoginRisk::None,
             regenerable: true,
             action: Action::Delete,
-            status: CandidateStatus::Ready,
+            status: if name == "target" && cargo_is_building(artifact) {
+                CandidateStatus::BlockedRunning {
+                    apps: vec!["cargo".into()],
+                }
+            } else {
+                CandidateStatus::Ready
+            },
             note: None,
             home: home.to_path_buf(),
         },
         project: project.to_path_buf(),
         project_type: t.id.into(),
         idle_days,
+        git: None,
     }
 }
 
@@ -212,6 +253,27 @@ pub fn find(root: &Path, max_depth: usize, min_idle_days: u64) -> Vec<ProjectArt
         .collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.candidate.bytes));
     v
+}
+
+/// Ask git about each checkout and split into (merged into the default branch, the rest).
+pub fn split_merged(mut v: Vec<ProjectArtifact>) -> (Vec<ProjectArtifact>, Vec<ProjectArtifact>) {
+    // One checkout can hold many projects, so ask git once per checkout.
+    let roots: Vec<Option<PathBuf>> = v.iter().map(|a| git::checkout_root(&a.project)).collect();
+    let mut unique: Vec<&PathBuf> = roots.iter().flatten().collect();
+    unique.sort();
+    unique.dedup();
+    let info: HashMap<&PathBuf, GitInfo> = unique
+        .into_par_iter()
+        .map(|r| (r, git::inspect(r)))
+        .collect();
+    for (a, r) in v.iter_mut().zip(&roots) {
+        a.git = r.as_ref().and_then(|r| info.get(r).cloned());
+    }
+    v.into_iter().partition(|a| {
+        a.git
+            .as_ref()
+            .is_some_and(|g| g.state == MergeState::Merged)
+    })
 }
 
 /// Re-derive a project artifact candidate for one path, used when applying a plan.
@@ -245,6 +307,47 @@ mod tests {
         assert_eq!(ids, ["project:node:node_modules", "project:rust:target"]);
         assert!(revalidate(&d.join("a/target"), "project:rust:target").is_some());
         assert!(revalidate(&d.join("c/target"), "project:rust:target").is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn merged_only_keeps_unfinished_checkouts() {
+        use crate::git::tests::{merge_topic, repo};
+        let d = repo("find");
+        let (merged, rest) = split_merged(find(&d, 2, 0));
+        assert!(merged.is_empty());
+        assert_eq!(rest[0].git.as_ref().unwrap().state, MergeState::Unmerged);
+        merge_topic(&d);
+        let (merged, rest) = split_merged(find(&d, 2, 0));
+        assert_eq!((merged.len(), rest.len()), (1, 0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn target_is_blocked_while_cargo_holds_its_lock() {
+        let d = std::env::temp_dir().join(format!("ds-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for (case, (file, mode)) in [
+            ("debug/.cargo-lock", libc::LOCK_EX),
+            ("debug/.cargo-lock", libc::LOCK_SH),
+            ("some-triple/release/.cargo-build-lock", libc::LOCK_EX),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A git started by another test can briefly inherit a lock, so never reuse a file.
+            let target = d.join(case.to_string()).join("target");
+            let path = target.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(path).unwrap();
+            assert!(!cargo_is_building(&target));
+            assert_eq!(unsafe { libc::flock(f.as_raw_fd(), mode) }, 0);
+            assert!(cargo_is_building(&target), "{file}");
+            // The same directory can also be listed as Maven output.
+            let maven = PROJECT_TYPES.iter().find(|t| t.id == "maven").unwrap();
+            let c = to_candidate(&d, maven, &target, &d).candidate;
+            assert_ne!(c.status, CandidateStatus::Ready);
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

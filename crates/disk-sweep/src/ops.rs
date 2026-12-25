@@ -165,6 +165,7 @@ pub struct ProjectArgs {
     pub root: Option<PathBuf>,
     pub max_depth: Option<usize>,
     pub min_idle_days: Option<u64>,
+    pub merged_only: bool,
     pub min_mb: Option<u64>,
 }
 
@@ -179,6 +180,11 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
     .into_iter()
     .filter(|p| p.candidate.bytes >= min)
     .collect();
+    let (found, excluded) = if a.merged_only {
+        projects::split_merged(found)
+    } else {
+        (found, Vec::new())
+    };
     let total: u64 = found.iter().map(|p| p.candidate.bytes).sum();
     Ok(json!({
         "root": root,
@@ -188,6 +194,12 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
             v["size"] = json!(human(a.candidate.bytes));
             v
         }).collect::<Vec<_>>(),
+        // Why `merged_only` left something out.
+        "excluded": excluded.iter().map(|a| json!({
+            "path": a.candidate.path,
+            "size": human(a.candidate.bytes),
+            "git": a.git,
+        })).collect::<Vec<_>>(),
     }))
 }
 
@@ -200,7 +212,9 @@ pub struct PlanArgs {
     pub selection: Selection,
     /// Also consider build artifacts under these project roots.
     pub project_roots: Vec<PathBuf>,
+    /// Default 30, or 0 with `project_merged_only`: merged work need not age first.
     pub project_min_idle_days: Option<u64>,
+    pub project_merged_only: bool,
     pub out: Option<PathBuf>,
 }
 
@@ -210,14 +224,21 @@ pub fn default_plan_path() -> PathBuf {
 
 pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
     let (mut eval, homes) = evaluate(p, &a.target)?;
+    let min_idle_days =
+        a.project_min_idle_days
+            .unwrap_or(if a.project_merged_only { 0 } else { 30 });
     for root in &a.project_roots {
-        eval.candidates.extend(
-            projects::find(root, 6, a.project_min_idle_days.unwrap_or(30))
-                .into_iter()
-                .map(|x| x.candidate),
-        );
+        let mut found = projects::find(root, 6, min_idle_days);
+        if a.project_merged_only {
+            found = projects::split_merged(found).0;
+        }
+        eval.candidates
+            .extend(found.into_iter().map(|x| x.candidate));
     }
-    let plan = plan::make_plan(&eval, &a.selection, &homes);
+    let mut plan = plan::make_plan(&eval, &a.selection, &homes);
+    for i in &mut plan.items {
+        i.require_merged = a.project_merged_only && i.rule_id.starts_with("project:");
+    }
     let out = a.out.clone().unwrap_or_else(default_plan_path);
     std::fs::write(&out, serde_json::to_vec_pretty(&plan)?)?;
     let needs_sudo = plan.items.iter().any(|i| !writable_parent(&i.path));
@@ -315,6 +336,19 @@ pub fn render_human(v: &Value) -> String {
                     c.get("rule_id").and_then(|x| x.as_str()).unwrap_or(""),
                 ));
             }
+        }
+    }
+    if let Some(arr) = v.get("excluded").and_then(|a| a.as_array()) {
+        if !arr.is_empty() {
+            s.push_str("\nkept (not known to be merged):\n");
+        }
+        for c in arr {
+            s.push_str(&format!(
+                "{:>9}  {:<16} {}\n",
+                c["size"].as_str().unwrap_or(""),
+                c["git"]["state"].as_str().unwrap_or("not_git"),
+                c["path"].as_str().unwrap_or("")
+            ));
         }
     }
     if let Some(arr) = v.get("paths").and_then(|a| a.as_array()) {

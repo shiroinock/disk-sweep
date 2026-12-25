@@ -121,6 +121,9 @@ enum Cmd {
         /// Only projects untouched for this many days.
         #[arg(long, default_value_t = 0)]
         min_idle_days: u64,
+        /// Only clean checkouts whose branch was merged into origin's default branch.
+        #[arg(long)]
+        merged_only: bool,
         #[arg(long, default_value_t = 10)]
         min_mb: u64,
     },
@@ -142,8 +145,12 @@ enum Cmd {
         /// Also include build artifacts under this root (repeatable).
         #[arg(long = "projects")]
         project_roots: Vec<PathBuf>,
-        #[arg(long, default_value_t = 30)]
-        project_min_idle_days: u64,
+        /// Default: 30, or 0 with --project-merged-only.
+        #[arg(long)]
+        project_min_idle_days: Option<u64>,
+        /// Only clean checkouts whose branch was merged; checked again when applying.
+        #[arg(long)]
+        project_merged_only: bool,
         /// Where to write the plan.
         #[arg(long)]
         plan_file: Option<PathBuf>,
@@ -231,11 +238,13 @@ fn main() -> Result<()> {
             root,
             max_depth,
             min_idle_days,
+            merged_only,
             min_mb,
         } => ops::projects(&ops::ProjectArgs {
             root: root.clone(),
             max_depth: Some(*max_depth),
             min_idle_days: Some(*min_idle_days),
+            merged_only: *merged_only,
             min_mb: Some(*min_mb),
         })?,
         Cmd::Plan {
@@ -246,6 +255,7 @@ fn main() -> Result<()> {
             include_non_regenerable,
             project_roots,
             project_min_idle_days,
+            project_merged_only,
             plan_file,
         } => ops::make_plan(
             p,
@@ -263,7 +273,8 @@ fn main() -> Result<()> {
                     include_non_regenerable: *include_non_regenerable,
                 },
                 project_roots: project_roots.clone(),
-                project_min_idle_days: Some(*project_min_idle_days),
+                project_min_idle_days: *project_min_idle_days,
+                project_merged_only: *project_merged_only,
                 out: plan_file.clone(),
             },
         )?,

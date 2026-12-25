@@ -44,10 +44,17 @@
           # Replays the live FSEvents log, which needs fseventsd and may be unavailable in a build sandbox.
           checkFlags = [ "--skip=fsevents::tests::journal_sees_a_new_file" ];
 
+          nativeCheckInputs = [ pkgs.git ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
-          # `ps` is the only runtime command on Linux; on macOS `ps` and `diskutil` are part of the OS.
-          postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-            wrapProgram $out/bin/disk-sweep --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.procps ]}
+          # `git` reports whether a checkout is merged; it comes first on PATH because
+          # macOS always has a /usr/bin/git, which only works with the Command Line Tools.
+          # `ps` is needed on Linux only; on macOS `ps` and `diskutil` are part of the OS.
+          postInstall = ''
+            wrapProgram $out/bin/disk-sweep --prefix PATH : ${
+              pkgs.lib.makeBinPath (
+                [ pkgs.git ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.procps
+              )
+            }
           '';
 
           meta = {
