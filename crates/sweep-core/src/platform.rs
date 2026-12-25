@@ -136,6 +136,36 @@ pub fn find_program(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
     on_path.or_else(|| fallbacks.iter().map(PathBuf::from).find(|p| p.is_file()))
 }
 
+/// Resolved executable paths of the running processes that this user may inspect.
+pub fn running_executables() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        // Leave room for processes started in between.
+        let mut pids = vec![0 as libc::pid_t; count.max(0) as usize + 256];
+        let bytes = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        pids.truncate(count.max(0) as usize);
+        pids.into_iter()
+            .filter_map(|pid| {
+                let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+                let len =
+                    unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+                buf.truncate(len.max(0) as usize);
+                (!buf.is_empty()).then(|| std::ffi::OsString::from_vec(buf).into())
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        list_dirs(Path::new("/proc"))
+            .iter()
+            .filter_map(|p| std::fs::read_link(p.join("exe")).ok())
+            .collect()
+    }
+}
+
 pub fn ps_processes() -> Vec<String> {
     let Some(ps) = find_program("ps", &["/bin/ps", "/usr/bin/ps"]) else {
         return Vec::new();

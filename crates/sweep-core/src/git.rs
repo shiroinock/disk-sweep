@@ -225,9 +225,14 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
                 &format!("refs/heads/{branch}"),
             ],
         );
-        // HEAD itself: a commit that was reset away says nothing about it.
+        // HEAD itself: a commit that was reset away says nothing about it. `git branch -c`
+        // copies the older entries of another branch.
         let made_head = format!("{head} commit");
-        log.is_some_and(|l| l.lines().any(|l| l.starts_with(&made_head)))
+        log.is_some_and(|l| {
+            l.lines()
+                .take_while(|l| !l.contains(" Branch: copied "))
+                .any(|l| l.starts_with(&made_head))
+        })
     };
     Some(if merged_by_name || committed_here() {
         MergeState::Merged
@@ -360,6 +365,11 @@ pub(crate) mod tests {
         // Follow-up work started from a commit that has since been merged.
         run(&d, &["checkout", "-qb", "child", "topic"]);
         assert_eq!(state(), MergeState::NoOwnCommits);
+
+        run(&d, &["branch", "-c", "topic", "copy"]);
+        run(&d, &["checkout", "-q", "copy"]);
+        assert_eq!(state(), MergeState::NoOwnCommits);
+        run(&d, &["checkout", "-q", "child"]);
 
         // A commit that was thrown away is not finished work.
         run(&d, &["commit", "-q", "--allow-empty", "-m", "tmp"]);

@@ -4,6 +4,7 @@
 
 use crate::git::{self, GitInfo, MergeState};
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
+use crate::platform::running_executables;
 use crate::scan::size_of;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -205,18 +206,41 @@ fn cargo_lock_is_held(target: &Path) -> bool {
             })
         })
     };
-    let subdirs = |dir: &Path| {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect::<Vec<_>>()
-    };
-    subdirs(target)
-        .iter()
-        .any(|d| locked(d) || subdirs(d).iter().any(|p| locked(p)))
+    // Triples and tools such as Miri add levels above the profile directory. Do not
+    // descend into a profile itself: `build` and `incremental` can be huge.
+    fn search(dir: &Path, levels: usize, locked: &dyn Fn(&Path) -> bool) -> bool {
+        locked(dir)
+            || levels > 0
+                && !dir.join(".fingerprint").exists()
+                && !dir.join(CARGO_LOCKS[0]).exists()
+                && std::fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .any(|e| search(&e.path(), levels - 1, locked))
+    }
+    search(target, 3, &locked)
+}
+
+/// What is using `target`: cargo while it compiles, or programs started from inside it,
+/// such as tests. Cargo no longer holds its lock while those run.
+fn target_users(target: &Path) -> Vec<String> {
+    let mut users: Vec<String> = Vec::new();
+    if cargo_is_building(target) {
+        users.push("cargo".into());
+    }
+    if let Ok(real) = target.canonicalize() {
+        users.extend(
+            running_executables()
+                .iter()
+                .filter(|exe| exe.starts_with(&real))
+                .filter_map(|exe| Some(exe.file_name()?.to_string_lossy().into_owned())),
+        );
+    }
+    users.sort();
+    users.dedup();
+    users
 }
 
 fn to_candidate(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -> ProjectArtifact {
@@ -230,6 +254,11 @@ fn to_candidate(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let users = if name == "target" {
+        target_users(artifact)
+    } else {
+        Vec::new()
+    };
     ProjectArtifact {
         candidate: Candidate {
             rule_id: format!("project:{}:{}", t.id, name),
@@ -240,12 +269,10 @@ fn to_candidate(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -
             login_risk: LoginRisk::None,
             regenerable: true,
             action: Action::Delete,
-            status: if name == "target" && cargo_is_building(artifact) {
-                CandidateStatus::BlockedRunning {
-                    apps: vec!["cargo".into()],
-                }
-            } else {
+            status: if users.is_empty() {
                 CandidateStatus::Ready
+            } else {
+                CandidateStatus::BlockedRunning { apps: users }
             },
             note: None,
             home: home.to_path_buf(),
@@ -344,6 +371,19 @@ mod tests {
     }
 
     #[test]
+    fn target_is_blocked_while_a_program_in_it_runs() {
+        // This test itself runs from a cargo target directory.
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(target_users(dir).contains(&name));
+        let empty = std::env::temp_dir().join(format!("ds-idle-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(target_users(&empty).is_empty());
+        std::fs::remove_dir_all(&empty).unwrap();
+    }
+
+    #[test]
     fn target_is_blocked_while_cargo_holds_its_lock() {
         let d = std::env::temp_dir().join(format!("ds-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -351,6 +391,7 @@ mod tests {
             ("debug/.cargo-lock", libc::LOCK_EX),
             ("debug/.cargo-lock", libc::LOCK_SH),
             ("some-triple/release/.cargo-build-lock", libc::LOCK_EX),
+            ("miri/some-triple/debug/.cargo-lock", libc::LOCK_EX),
         ]
         .into_iter()
         .enumerate()
