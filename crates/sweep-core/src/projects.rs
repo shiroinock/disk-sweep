@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 pub struct ProjectType {
     pub id: &'static str,
@@ -181,6 +183,19 @@ fn collect(
 const CARGO_LOCKS: &[&str] = &[".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
 fn cargo_is_building(target: &Path) -> bool {
+    // Checking takes the lock for a moment. One directory can be listed under two project
+    // types, and another disk-sweep may be running, so do not mistake a check for a build.
+    static CHECKING: Mutex<()> = Mutex::new(());
+    let _guard = CHECKING.lock().unwrap_or_else(|e| e.into_inner());
+    (0..3).all(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cargo_lock_is_held(target)
+    })
+}
+
+fn cargo_lock_is_held(target: &Path) -> bool {
     let locked = |dir: &Path| {
         CARGO_LOCKS.iter().any(|name| {
             std::fs::File::open(dir.join(name)).is_ok_and(|f| {

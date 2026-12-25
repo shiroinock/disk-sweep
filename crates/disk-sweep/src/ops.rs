@@ -1,7 +1,7 @@
 //! Operations shared by the CLI and the MCP server. Every function returns JSON so the
 //! two front ends stay identical.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -224,6 +224,9 @@ pub fn default_plan_path() -> PathBuf {
 
 pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
     let (mut eval, homes) = evaluate(p, &a.target)?;
+    if a.project_merged_only && a.project_roots.is_empty() {
+        bail!("project_merged_only needs project_roots (--projects <root>)");
+    }
     let min_idle_days =
         a.project_min_idle_days
             .unwrap_or(if a.project_merged_only { 0 } else { 30 });

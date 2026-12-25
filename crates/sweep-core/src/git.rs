@@ -50,11 +50,13 @@ pub fn checkout_root(dir: &Path) -> Option<PathBuf> {
 /// Runs git in `dir`; `None` if it could not run or exited with an error.
 ///
 /// Repositories are not trusted: listing them must not run commands from their config.
-fn git_with(dir: &Path, config: &[(String, &str)], args: &[&str]) -> Option<String> {
+fn git_bytes(dir: &Path, config: &[(String, &str)], args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = Command::new(find_program("git", &[])?);
     cmd.arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false"])
+        // Would run `gpg.program`.
+        .args(["-c", "log.showSignature=false"])
         .args(args)
         // Keep `status` from rewriting the index, whose mtime feeds `idle_days`.
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -70,9 +72,13 @@ fn git_with(dir: &Path, config: &[(String, &str)], args: &[&str]) -> Option<Stri
             .env(format!("GIT_CONFIG_VALUE_{i}"), value);
     }
     let out = cmd.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    out.status.success().then_some(out.stdout)
+}
+
+/// Output that is not UTF-8 counts as a failure: a mangled filter name would not be turned off.
+fn git_with(dir: &Path, config: &[(String, &str)], args: &[&str]) -> Option<String> {
+    let out = String::from_utf8(git_bytes(dir, config, args)?).ok()?;
+    Some(out.trim_end().to_string())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -177,24 +183,50 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
     let head = git(root, &["rev-parse", "HEAD"])?;
     // Merge commits keep the default branch as first parent, so commits that came in
     // through a merge are reachable but not on this chain.
-    let mainline = git(root, &["rev-list", "--first-parent", &base])?;
-    // A branch started from someone else's merged commit looks the same, so also ask the
-    // reflog whether anything was committed on this branch.
-    let log = git(
+    let log = git_bytes(
         root,
-        &[
-            "reflog",
-            "show",
-            "--format=%gs",
-            &format!("refs/heads/{branch}"),
-        ],
+        &[],
+        &["log", "--first-parent", "--format=%H %P%x09%s", &base],
     )?;
-    let committed_here = log.lines().any(|l| l.starts_with("commit"));
-    Some(if committed_here && !mainline.lines().any(|c| c == head) {
+    // Old commit messages may be in any encoding.
+    let log = String::from_utf8_lossy(&log);
+    let mainline: Vec<(&str, &str)> = log.lines().filter_map(|l| l.split_once('\t')).collect();
+    if mainline.iter().any(|(ids, _)| ids.starts_with(&head)) {
+        return Some(MergeState::NoOwnCommits);
+    }
+    // A branch started from someone else's merged commit looks the same up to here. Ask
+    // for a sign of this branch itself: a merge that names it, or a commit in its reflog
+    // (which git drops after 90 days by default).
+    let merged_by_name = mainline.iter().any(|(ids, subject)| {
+        ids.split(' ').skip(2).any(|parent| parent == head) && names_branch(subject, branch)
+    });
+    let committed_here = || {
+        let log = git(
+            root,
+            &[
+                "reflog",
+                "show",
+                "--format=%gs",
+                &format!("refs/heads/{branch}"),
+            ],
+        );
+        log.is_some_and(|l| l.lines().any(|l| l.starts_with("commit")))
+    };
+    Some(if merged_by_name || committed_here() {
         MergeState::Merged
     } else {
         MergeState::NoOwnCommits
     })
+}
+
+/// `Merge pull request #1 from owner/<branch>` or `Merge branch '<branch>' ...`.
+fn names_branch(subject: &str, branch: &str) -> bool {
+    subject
+        .strip_prefix("Merge pull request #")
+        .and_then(|s| s.split_once(" from "))
+        .and_then(|(_, from)| from.split_once('/'))
+        .is_some_and(|(_, b)| b == branch)
+        || subject.starts_with(&format!("Merge branch '{branch}'"))
 }
 
 /// True only when the checkout containing `dir` is positively known to be merged.
@@ -210,6 +242,10 @@ pub(crate) mod tests {
         let ok = Command::new("git")
             .arg("-C")
             .arg(dir)
+            // Set when the tests run from a git hook; they would point at the real repository.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args([
                 "-c",
@@ -309,6 +345,91 @@ pub(crate) mod tests {
         // The setup is real: a plain status does run the filter.
         run(&d, &["status", "--porcelain"]);
         assert!(mark.exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn merge_commit_naming_the_branch_replaces_an_expired_reflog() {
+        let d = repo("expired");
+        run(&d, &["checkout", "-q", "main"]);
+        let subject = "Merge pull request #1 from someone/topic";
+        run(&d, &["merge", "-q", "--no-ff", "-m", subject, "topic"]);
+        run(&d, &["update-ref", "refs/remotes/origin/main", "main"]);
+        run(&d, &["checkout", "-q", "topic"]);
+        run(&d, &["reflog", "expire", "--expire=all", "--all"]);
+        assert_eq!(inspect(&d).state, MergeState::Merged);
+        run(&d, &["checkout", "-qb", "child"]);
+        assert_eq!(inspect(&d).state, MergeState::NoOwnCommits);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn matches_whole_branch_names() {
+        assert!(names_branch("Merge pull request #1 from o/a/b", "a/b"));
+        assert!(!names_branch("Merge pull request #1 from o/a/b", "b"));
+        assert!(names_branch("Merge branch 'b' into main", "b"));
+        assert!(!names_branch("Merge branch 'bc'", "b"));
+    }
+
+    #[test]
+    fn does_not_run_gpg_program_from_the_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = repo("gpg");
+        merge_topic(&d);
+        // A signed commit on top of topic, merged as well. The signature need not be valid.
+        let raw = Command::new("git")
+            .arg("-C")
+            .arg(&d)
+            .env_remove("GIT_DIR")
+            .args(["cat-file", "commit", "topic"])
+            .output()
+            .unwrap();
+        let raw = String::from_utf8(raw.stdout).unwrap();
+        let sig = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----";
+        let object = d.join("target/commit");
+        std::fs::write(&object, raw.replacen("\n\n", &format!("\n{sig}\n\n"), 1)).unwrap();
+        let oid = git(
+            &d,
+            &[
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                object.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        run(&d, &["reset", "-q", "--hard", &oid]);
+        merge_topic(&d);
+
+        let mark = d.join("target/ran");
+        let gpg = d.join("target/gpg");
+        std::fs::write(&gpg, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+        std::fs::set_permissions(&gpg, PermissionsExt::from_mode(0o755)).unwrap();
+        run(&d, &["config", "gpg.program", gpg.to_str().unwrap()]);
+        run(&d, &["config", "log.showSignature", "true"]);
+        assert_eq!(inspect(&d).state, MergeState::Merged);
+        assert!(!mark.exists());
+
+        // The setup is real: a plain log does run it.
+        run(&d, &["log", "-1", "--format=%H", "topic"]);
+        assert!(mark.exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn filter_names_that_are_not_utf8_are_not_trusted() {
+        use std::io::Write;
+        let d = repo("bytes");
+        merge_topic(&d);
+        assert_eq!(inspect(&d).state, MergeState::Merged);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.join(".git/config"))
+            .unwrap()
+            .write_all(b"[filter \"a\xff\"]\n\tclean = false\n")
+            .unwrap();
+        assert_eq!(inspect(&d).state, MergeState::Unknown);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
