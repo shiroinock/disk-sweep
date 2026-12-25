@@ -223,16 +223,17 @@ fn cargo_lock_is_held(target: &Path) -> bool {
     search(target, 3, &locked)
 }
 
-/// What is using `target`: cargo while it compiles, or programs started from inside it,
-/// such as tests. Cargo no longer holds its lock while those run.
-fn target_users(target: &Path) -> Vec<String> {
+/// What is using `artifact`: cargo while it compiles, or programs started from inside it,
+/// such as tests (cargo no longer holds its lock while those run). Programs that an
+/// interpreter outside runs, such as a Node dev server, are not seen.
+fn users_of(artifact: &Path, running: &[PathBuf]) -> Vec<String> {
     let mut users: Vec<String> = Vec::new();
-    if cargo_is_building(target) {
+    if artifact.file_name().is_some_and(|n| n == "target") && cargo_is_building(artifact) {
         users.push("cargo".into());
     }
-    if let Ok(real) = target.canonicalize() {
+    if let Ok(real) = artifact.canonicalize() {
         users.extend(
-            running_executables()
+            running
                 .iter()
                 .filter(|exe| exe.starts_with(&real))
                 .filter_map(|exe| Some(exe.file_name()?.to_string_lossy().into_owned())),
@@ -243,7 +244,13 @@ fn target_users(target: &Path) -> Vec<String> {
     users
 }
 
-fn to_candidate(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -> ProjectArtifact {
+fn to_candidate(
+    project: &Path,
+    t: &ProjectType,
+    artifact: &Path,
+    home: &Path,
+    running: &[PathBuf],
+) -> ProjectArtifact {
     let (bytes, _) = size_of(artifact);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -254,11 +261,7 @@ fn to_candidate(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let users = if name == "target" {
-        target_users(artifact)
-    } else {
-        Vec::new()
-    };
+    let users = users_of(artifact, running);
     ProjectArtifact {
         candidate: Candidate {
             rule_id: format!("project:{}:{}", t.id, name),
@@ -288,9 +291,10 @@ fn to_candidate(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -
 pub fn find(root: &Path, max_depth: usize, min_idle_days: u64) -> Vec<ProjectArtifact> {
     let mut raw = Vec::new();
     collect(root, 0, max_depth, &mut raw);
+    let running = running_executables();
     let mut v: Vec<ProjectArtifact> = raw
         .par_iter()
-        .map(|(proj, t, art)| to_candidate(proj, t, art, root))
+        .map(|(proj, t, art)| to_candidate(proj, t, art, root, &running))
         .filter(|a| a.idle_days >= min_idle_days)
         .collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.candidate.bytes));
@@ -332,7 +336,7 @@ pub fn revalidate(path: &Path, rule_id: &str) -> Option<Candidate> {
         .find(|t| {
             t.artifacts.contains(&name.as_str()) && rule_id == format!("project:{}:{}", t.id, name)
         })
-        .map(|t| to_candidate(project, t, path, project).candidate)
+        .map(|t| to_candidate(project, t, path, project, &running_executables()).candidate)
 }
 
 #[cfg(test)]
@@ -371,15 +375,15 @@ mod tests {
     }
 
     #[test]
-    fn target_is_blocked_while_a_program_in_it_runs() {
+    fn artifact_is_blocked_while_a_program_in_it_runs() {
         // This test itself runs from a cargo target directory.
         let exe = std::env::current_exe().unwrap();
         let dir = exe.parent().unwrap();
         let name = exe.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(target_users(dir).contains(&name));
+        assert!(users_of(dir, &running_executables()).contains(&name));
         let empty = std::env::temp_dir().join(format!("ds-idle-{}", std::process::id()));
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(target_users(&empty).is_empty());
+        assert!(users_of(&empty, &running_executables()).is_empty());
         std::fs::remove_dir_all(&empty).unwrap();
     }
 
@@ -406,7 +410,7 @@ mod tests {
             assert!(cargo_is_building(&target), "{file}");
             // The same directory can also be listed as Maven output.
             let maven = PROJECT_TYPES.iter().find(|t| t.id == "maven").unwrap();
-            let c = to_candidate(&d, maven, &target, &d).candidate;
+            let c = to_candidate(&d, maven, &target, &d, &[]).candidate;
             assert_ne!(c.status, CandidateStatus::Ready);
         }
         std::fs::remove_dir_all(&d).unwrap();

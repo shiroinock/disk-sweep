@@ -26,7 +26,7 @@ pub enum MergeState {
     /// Only files with a content filter such as Git LFS look changed. Filters are not run
     /// here, so it is unclear whether they really are.
     FiltersNotRun,
-    /// git is missing, refused to run, there is no default branch to compare with,
+    /// git is missing or older than 2.31, refused to run, there is no default branch to compare with,
     /// submodules are involved, or the checkout does not track the project.
     Unknown,
 }
@@ -90,8 +90,21 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     git_with(dir, &[], args)
 }
 
+/// Whether git reads `GIT_CONFIG_COUNT` (2.31). Older versions ignore it without a word,
+/// and would run the filters.
+fn reads_config_from_env(version: &str) -> bool {
+    let mut parts = version
+        .trim_start_matches("git version ")
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (2, 31)
+}
+
 /// Settings that turn off every configured content filter, which `status` would run.
 fn without_filters(root: &Path) -> Option<Vec<(String, &'static str)>> {
+    if !reads_config_from_env(&git(root, &["version"])?) {
+        return None;
+    }
     let keys = git(root, &["config", "--null", "--name-only", "--list"])?;
     let mut drivers: Vec<&str> = keys
         .split('\0')
@@ -430,6 +443,15 @@ pub(crate) mod tests {
         run(&d, &["checkout", "-qb", "child"]);
         assert_eq!(inspect(&d).state, MergeState::NoOwnCommits);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn needs_git_that_reads_config_from_the_environment() {
+        assert!(reads_config_from_env("git version 2.50.1 (Apple Git-155)"));
+        assert!(reads_config_from_env("git version 2.31.0"));
+        assert!(reads_config_from_env("git version 3.0.0-rc1"));
+        assert!(!reads_config_from_env("git version 2.30.2"));
+        assert!(!reads_config_from_env("unexpected"));
     }
 
     #[test]

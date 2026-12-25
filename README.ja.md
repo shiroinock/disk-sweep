@@ -64,7 +64,9 @@ disk-sweep apply --plan /tmp/disk-sweep-123.plan.json        # 試し実行(削�
 disk-sweep apply --plan /tmp/disk-sweep-123.plan.json --yes  # 削除する
 ```
 
-`--merged-only` は、タスクごとに worktree を作る使い方に向いています。終わったと確かめられないもの(未コミットや未追跡のファイルがある、マージされていない、そのブランチでコミットしていない、detached HEAD、`develop` や `release/*` のような使い続けるブランチ、サブモジュールがある、git で追跡していないプロジェクト)は残し、理由を `excluded` に出します。Git LFS などのフィルタは動かさないので、対象のファイルに触った checkout は `filters_not_run` として残ります。見分けられるのはマージコミットだけなので、squash や rebase で取り込んだブランチは未マージとして扱います。手元の参照だけを見るため、先に `git fetch` してください。`apply` は削除の直前にもう一度確かめます。cargo がコンパイル中の `target` と、中のプログラムが動いている `target` は `blocked_running` になります。
+`--merged-only` は、タスクごとに worktree を作る使い方に向いています。終わったと確かめられないもの(未コミットや未追跡のファイルがある、マージされていない、そのブランチでコミットしていない、detached HEAD、`develop` や `release/*` のような使い続けるブランチ、サブモジュールがある、git で追跡していないプロジェクト)は残し、理由を `excluded` に出します。Git LFS などのフィルタは動かさないので、対象のファイルに触った checkout は `filters_not_run` として残ります。見分けられるのはマージコミットだけなので、squash や rebase で取り込んだブランチは未マージとして扱います。手元の参照だけを見るため、先に `git fetch` してください。`apply` は削除の直前にもう一度確かめます。git 2.31 以降が必要です。
+
+cargo がコンパイル中の `target` と、中のプログラムが動いている成果物のフォルダは `blocked_running` になります。`node_modules` を使う Node の開発サーバーのように、外にあるインタプリタが動かすプログラムは見分けられません。
 
 MCP サーバーとスキルの登録は `disk-sweep setup --yes` で行えます。`disk-sweep skill` でスキルの中身を出力することもできます。
 
