@@ -111,22 +111,26 @@ fn without_filters(root: &Path) -> Option<Vec<(String, &'static str)>> {
     )
 }
 
+/// Name of the ref that `name` points to, without `prefix`. `--short` would add `heads/`
+/// when a tag has the same name.
+fn points_to(root: &Path, name: &str, prefix: &str) -> Option<String> {
+    let full = git(root, &["symbolic-ref", "-q", name])?;
+    full.strip_prefix(prefix).map(str::to_string)
+}
+
 fn default_branch(root: &Path) -> Option<String> {
-    git(
-        root,
-        &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
-    )
-    .into_iter()
-    .chain(["origin/main".to_string(), "origin/master".to_string()])
-    .find(|r| {
-        let full = format!("refs/remotes/{r}");
-        git(root, &["rev-parse", "-q", "--verify", &full]).is_some()
-    })
+    points_to(root, "refs/remotes/origin/HEAD", "refs/remotes/")
+        .into_iter()
+        .chain(["origin/main".to_string(), "origin/master".to_string()])
+        .find(|r| {
+            let full = format!("refs/remotes/{r}");
+            git(root, &["rev-parse", "-q", "--verify", &full]).is_some()
+        })
 }
 
 pub fn inspect(root: &Path) -> GitInfo {
     let base = default_branch(root);
-    let branch = git(root, &["symbolic-ref", "-q", "--short", "HEAD"]);
+    let branch = points_to(root, "HEAD", "refs/heads/");
     let state = match (&base, &branch) {
         (None, _) => MergeState::Unknown,
         (_, None) => MergeState::Detached,
@@ -339,6 +343,11 @@ pub(crate) mod tests {
         assert!(!is_merged(&d.join("target")));
         assert_eq!(inspect(&d).branch.as_deref(), Some("topic"));
         assert_eq!(inspect(&d).base.as_deref(), Some("origin/main"));
+
+        // A tag with the same name makes the short name ambiguous.
+        run(&d, &["tag", "topic", "main"]);
+        assert_eq!(state(), MergeState::Merged);
+        run(&d, &["tag", "-d", "topic"]);
 
         run(&d, &["config", "status.showUntrackedFiles", "no"]);
         std::fs::write(d.join("new.rs"), "").unwrap();
