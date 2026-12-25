@@ -240,6 +240,7 @@ pub(crate) mod tests {
 
     pub(crate) fn run(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
+            .arg("--no-pager")
             .arg("-C")
             .arg(dir)
             // Set when the tests run from a git hook; they would point at the real repository.
