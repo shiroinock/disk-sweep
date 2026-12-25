@@ -9,7 +9,9 @@ use crate::scan::size_of;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -223,6 +225,20 @@ fn cargo_lock_is_held(target: &Path) -> bool {
     search(target, 3, &locked)
 }
 
+/// macOS shows the data volume both at `/` and here, and `canonicalize` keeps the prefix.
+fn without_data_prefix(p: &Path) -> &Path {
+    match p.strip_prefix("/System/Volumes/Data") {
+        // Stay absolute: keep the slash before the rest.
+        Ok(rest) if !rest.as_os_str().is_empty() => {
+            let all = p.as_os_str().as_bytes();
+            Path::new(OsStr::from_bytes(
+                &all[all.len() - rest.as_os_str().len() - 1..],
+            ))
+        }
+        _ => p,
+    }
+}
+
 /// What is using `artifact`: cargo while it compiles, or programs started from inside it,
 /// such as tests (cargo no longer holds its lock while those run). Programs that an
 /// interpreter outside runs, such as a Node dev server, are not seen.
@@ -232,10 +248,11 @@ fn users_of(artifact: &Path, running: &[PathBuf]) -> Vec<String> {
         users.push("cargo".into());
     }
     if let Ok(real) = artifact.canonicalize() {
+        let real = without_data_prefix(&real);
         users.extend(
             running
                 .iter()
-                .filter(|exe| exe.starts_with(&real))
+                .filter(|exe| without_data_prefix(exe).starts_with(real))
                 .filter_map(|exe| Some(exe.file_name()?.to_string_lossy().into_owned())),
         );
     }
@@ -381,6 +398,10 @@ mod tests {
         let dir = exe.parent().unwrap();
         let name = exe.file_name().unwrap().to_string_lossy().into_owned();
         assert!(users_of(dir, &running_executables()).contains(&name));
+        let data = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").unwrap());
+        if data.exists() {
+            assert!(users_of(&data, &running_executables()).contains(&name));
+        }
         let empty = std::env::temp_dir().join(format!("ds-idle-{}", std::process::id()));
         std::fs::create_dir_all(&empty).unwrap();
         assert!(users_of(&empty, &running_executables()).is_empty());

@@ -185,10 +185,19 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
     } else {
         (found, Vec::new())
     };
-    let total: u64 = found.iter().map(|p| p.candidate.bytes).sum();
+    // `make_plan` refuses anything that is in use, so do not promise it.
+    let (ready, blocked): (Vec<_>, Vec<_>) = found
+        .iter()
+        .partition(|p| p.candidate.status == CandidateStatus::Ready);
+    let sum =
+        |v: &[&projects::ProjectArtifact]| -> u64 { v.iter().map(|p| p.candidate.bytes).sum() };
     Ok(json!({
         "root": root,
-        "summary": { "total": human(total), "count": found.len() },
+        "summary": {
+            "total": human(sum(&ready)),
+            "count": ready.len(),
+            "blocked_by_running_apps": human(sum(&blocked)),
+        },
         "artifacts": found.iter().map(|a| {
             let mut v = serde_json::to_value(a).unwrap();
             v["size"] = json!(human(a.candidate.bytes));

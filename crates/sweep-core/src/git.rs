@@ -238,13 +238,13 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
                 &format!("refs/heads/{branch}"),
             ],
         );
-        // HEAD itself: a commit that was reset away says nothing about it. `git branch -c`
-        // copies the older entries of another branch.
-        let made_head = format!("{head} commit");
+        // Entries for HEAD itself: a commit that was reset away says nothing about it.
+        // `git branch -c` copies the older entries of another branch.
         log.is_some_and(|l| {
             l.lines()
-                .take_while(|l| !l.contains(" Branch: copied "))
-                .any(|l| l.starts_with(&made_head))
+                .filter_map(|l| l.split_once(' '))
+                .take_while(|(_, entry)| !entry.starts_with("Branch: copied "))
+                .any(|(id, entry)| id == head && creates_commit(entry, &head))
         })
     };
     Some(if merged_by_name || committed_here() {
@@ -274,6 +274,20 @@ fn only_filtered_files(root: &Path, changes: &str) -> bool {
                 .chunks(3)
                 .all(|f| !["unspecified", "unset", "set"].contains(&f[2]))
     })
+}
+
+/// Whether a reflog entry that moved a branch to `head` made that commit, rather than
+/// moving to one that existed.
+fn creates_commit(entry: &str, head: &str) -> bool {
+    if let Some((_, onto)) = entry.split_once(" (finish): ") {
+        // `rebase` and `pull --rebase`; without commits to replay it ends up on the new base.
+        return !onto.ends_with(&format!(" onto {head}"));
+    }
+    ["commit", "cherry-pick", "revert", "am"].iter().any(|c| {
+        entry
+            .strip_prefix(c)
+            .is_some_and(|rest| rest.starts_with([':', ' ']))
+    }) && entry != "cherry-pick: fast-forward"
 }
 
 /// `Merge pull request #1 from owner/<branch>` or `Merge branch '<branch>' ...`.
@@ -452,6 +466,25 @@ pub(crate) mod tests {
         assert!(reads_config_from_env("git version 3.0.0-rc1"));
         assert!(!reads_config_from_env("git version 2.30.2"));
         assert!(!reads_config_from_env("unexpected"));
+    }
+
+    #[test]
+    fn rebased_work_counts_but_an_empty_rebase_does_not() {
+        let d = repo("rebase");
+        run(&d, &["checkout", "-q", "main"]);
+        run(&d, &["commit", "-q", "--allow-empty", "-m", "other"]);
+        run(&d, &["checkout", "-q", "topic"]);
+        std::fs::write(d.join("work.rs"), "").unwrap();
+        run(&d, &["add", "."]);
+        run(&d, &["commit", "-qm", "real work"]);
+        run(&d, &["rebase", "-q", "main"]);
+        merge_topic(&d);
+        assert_eq!(inspect(&d).state, MergeState::Merged);
+
+        run(&d, &["checkout", "-qb", "empty", "topic~1"]);
+        run(&d, &["rebase", "-q", "topic"]);
+        assert_eq!(inspect(&d).state, MergeState::NoOwnCommits);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
