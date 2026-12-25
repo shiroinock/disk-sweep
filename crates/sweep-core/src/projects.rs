@@ -283,6 +283,11 @@ pub fn split_merged(mut v: Vec<ProjectArtifact>) -> (Vec<ProjectArtifact>, Vec<P
         .collect();
     for (a, r) in v.iter_mut().zip(&roots) {
         a.git = r.as_ref().and_then(|r| info.get(r).cloned());
+        if let Some(g) = &mut a.git {
+            if g.state == MergeState::Merged && !git::is_tracked(&a.project) {
+                g.state = MergeState::Unknown;
+            }
+        }
     }
     v.into_iter().partition(|a| {
         a.git

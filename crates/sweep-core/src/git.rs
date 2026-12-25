@@ -23,8 +23,11 @@ pub enum MergeState {
     Detached,
     /// There are uncommitted or untracked files.
     Dirty,
-    /// git is missing, refused to run, there is no default branch to compare with, or
-    /// submodules are involved.
+    /// Only files with a content filter such as Git LFS look changed. Filters are not run
+    /// here, so it is unclear whether they really are.
+    FiltersNotRun,
+    /// git is missing, refused to run, there is no default branch to compare with,
+    /// submodules are involved, or the checkout does not track the project.
     Unknown,
 }
 
@@ -62,6 +65,8 @@ fn git_bytes(dir: &Path, config: &[(String, &str)], args: &[&str]) -> Option<Vec
         .env("GIT_OPTIONAL_LOCKS", "0")
         // Stay offline in partial clones.
         .env("GIT_NO_LAZY_FETCH", "1")
+        // The same for versions of git that do not know the variable above.
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_CONFIG_COUNT", config.len().to_string())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -169,11 +174,17 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
     let status = [
         "status",
         "--porcelain",
+        "-z",
         "--untracked-files=normal",
         "--ignore-submodules=dirty",
     ];
-    if !git_with(root, &without_filters(root)?, &status)?.is_empty() {
-        return Some(MergeState::Dirty);
+    let changes = git_with(root, &without_filters(root)?, &status)?;
+    if !changes.is_empty() {
+        return Some(if only_filtered_files(root, &changes) {
+            MergeState::FiltersNotRun
+        } else {
+            MergeState::Dirty
+        });
     }
     let base = format!("refs/remotes/{base}");
     let ahead = git(root, &["rev-list", "--count", &format!("{base}..HEAD")])?;
@@ -206,16 +217,40 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
             &[
                 "reflog",
                 "show",
-                "--format=%gs",
+                "--format=%H %gs",
                 &format!("refs/heads/{branch}"),
             ],
         );
-        log.is_some_and(|l| l.lines().any(|l| l.starts_with("commit")))
+        // HEAD itself: a commit that was reset away says nothing about it.
+        let made_head = format!("{head} commit");
+        log.is_some_and(|l| l.lines().any(|l| l.starts_with(&made_head)))
     };
     Some(if merged_by_name || committed_here() {
         MergeState::Merged
     } else {
         MergeState::NoOwnCommits
+    })
+}
+
+/// Whether every change is an unstaged edit of a file with a content filter such as Git LFS.
+/// With filters off, git cannot tell those from unchanged files.
+fn only_filtered_files(root: &Path, changes: &str) -> bool {
+    let paths: Option<Vec<&str>> = changes
+        .split_terminator('\0')
+        .map(|c| c.strip_prefix(" M "))
+        .collect();
+    let Some(paths) = paths.filter(|p| p.len() <= 1000) else {
+        return false;
+    };
+    let mut args = vec!["check-attr", "-z", "filter", "--"];
+    args.extend(&paths);
+    // Path, attribute name and value for each path.
+    git(root, &args).is_some_and(|out| {
+        let fields: Vec<&str> = out.split_terminator('\0').collect();
+        fields.len() == paths.len() * 3
+            && fields
+                .chunks(3)
+                .all(|f| !["unspecified", "unset", "set"].contains(&f[2]))
     })
 }
 
@@ -229,9 +264,16 @@ fn names_branch(subject: &str, branch: &str) -> bool {
         || subject.starts_with(&format!("Merge branch '{branch}'"))
 }
 
-/// True only when the checkout containing `dir` is positively known to be merged.
-pub fn is_merged(dir: &Path) -> bool {
-    checkout_root(dir).is_some_and(|r| inspect(&r).state == MergeState::Merged)
+/// Whether `project` holds files tracked by the checkout around it. An ignored folder can
+/// hold a project of its own, about which the checkout says nothing.
+pub fn is_tracked(project: &Path) -> bool {
+    git_bytes(project, &[], &["ls-files", "--", "."]).is_some_and(|o| !o.is_empty())
+}
+
+/// True only when `project` is positively known to be part of a merged checkout.
+pub fn is_merged(project: &Path) -> bool {
+    checkout_root(project).is_some_and(|r| inspect(&r).state == MergeState::Merged)
+        && is_tracked(project)
 }
 
 #[cfg(test)]
@@ -292,7 +334,9 @@ pub(crate) mod tests {
 
         merge_topic(&d);
         assert_eq!(state(), MergeState::Merged);
-        assert!(is_merged(&d.join("target")));
+        assert!(is_merged(&d));
+        // An untracked project in an ignored folder.
+        assert!(!is_merged(&d.join("target")));
         assert_eq!(inspect(&d).branch.as_deref(), Some("topic"));
         assert_eq!(inspect(&d).base.as_deref(), Some("origin/main"));
 
@@ -306,6 +350,11 @@ pub(crate) mod tests {
 
         // Follow-up work started from a commit that has since been merged.
         run(&d, &["checkout", "-qb", "child", "topic"]);
+        assert_eq!(state(), MergeState::NoOwnCommits);
+
+        // A commit that was thrown away is not finished work.
+        run(&d, &["commit", "-q", "--allow-empty", "-m", "tmp"]);
+        run(&d, &["reset", "-q", "--hard", "HEAD~1"]);
         assert_eq!(state(), MergeState::NoOwnCommits);
 
         run(&d, &["checkout", "-q", "--detach", "topic"]);
@@ -409,7 +458,8 @@ pub(crate) mod tests {
         std::fs::set_permissions(&gpg, PermissionsExt::from_mode(0o755)).unwrap();
         run(&d, &["config", "gpg.program", gpg.to_str().unwrap()]);
         run(&d, &["config", "log.showSignature", "true"]);
-        assert_eq!(inspect(&d).state, MergeState::Merged);
+        // Reads both the log and the reflog; the commit was not made on this branch.
+        assert_eq!(inspect(&d).state, MergeState::NoOwnCommits);
         assert!(!mark.exists());
 
         // The setup is real: a plain log does run it.
@@ -431,6 +481,23 @@ pub(crate) mod tests {
             .write_all(b"[filter \"a\xff\"]\n\tclean = false\n")
             .unwrap();
         assert_eq!(inspect(&d).state, MergeState::Unknown);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn filtered_files_are_not_called_dirty() {
+        let d = repo("lfs");
+        run(&d, &["config", "filter.up.clean", "tr a-z A-Z"]);
+        std::fs::write(d.join(".gitattributes"), "*.bin filter=up\n").unwrap();
+        std::fs::write(d.join("a.bin"), "one").unwrap();
+        std::fs::write(d.join("b.txt"), "one").unwrap();
+        run(&d, &["add", "."]);
+        run(&d, &["commit", "-qm", "files"]);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(d.join("a.bin"), "one").unwrap();
+        assert_eq!(inspect(&d).state, MergeState::FiltersNotRun);
+        std::fs::write(d.join("b.txt"), "two").unwrap();
+        assert_eq!(inspect(&d).state, MergeState::Dirty);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
