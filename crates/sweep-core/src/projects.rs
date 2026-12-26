@@ -242,11 +242,22 @@ fn without_data_prefix(p: &Path) -> &Path {
 /// What is using `artifact`: cargo while it compiles, or programs started from inside it,
 /// such as tests (cargo no longer holds its lock while those run). Programs that an
 /// interpreter outside runs, such as a Node dev server, are not seen.
-fn users_of(artifact: &Path, running: &[PathBuf]) -> Vec<String> {
+///
+/// Without `running`, looks for programs itself, after checking the lock: the other way
+/// round, a build that ends in between and starts its tests would be missed by both.
+fn users_of(artifact: &Path, running: Option<&[PathBuf]>) -> Vec<String> {
     let mut users: Vec<String> = Vec::new();
     if artifact.file_name().is_some_and(|n| n == "target") && cargo_is_building(artifact) {
         users.push("cargo".into());
     }
+    let now;
+    let running = match running {
+        Some(running) => running,
+        None => {
+            now = running_executables();
+            &now
+        }
+    };
     if let Ok(real) = artifact.canonicalize() {
         let real = without_data_prefix(&real);
         users.extend(
@@ -261,8 +272,7 @@ fn users_of(artifact: &Path, running: &[PathBuf]) -> Vec<String> {
     users
 }
 
-/// Without `running`, looks for running programs itself, after measuring the size: that can
-/// take long enough for something to start in the meantime.
+/// Checks for users last: measuring the size can take long enough for one to start.
 fn to_candidate(
     project: &Path,
     t: &ProjectType,
@@ -280,10 +290,7 @@ fn to_candidate(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let users = match running {
-        Some(running) => users_of(artifact, running),
-        None => users_of(artifact, &running_executables()),
-    };
+    let users = users_of(artifact, running);
     ProjectArtifact {
         candidate: Candidate {
             rule_id: format!("project:{}:{}", t.id, name),
@@ -402,14 +409,14 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let dir = exe.parent().unwrap();
         let name = exe.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(users_of(dir, &running_executables()).contains(&name));
+        assert!(users_of(dir, None).contains(&name));
         let data = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").unwrap());
         if data.exists() {
-            assert!(users_of(&data, &running_executables()).contains(&name));
+            assert!(users_of(&data, None).contains(&name));
         }
         let empty = std::env::temp_dir().join(format!("ds-idle-{}", std::process::id()));
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(users_of(&empty, &running_executables()).is_empty());
+        assert!(users_of(&empty, None).is_empty());
         std::fs::remove_dir_all(&empty).unwrap();
     }
 
