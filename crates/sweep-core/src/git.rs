@@ -30,7 +30,7 @@ pub enum MergeState {
     FiltersNotRun,
     /// git is missing or older than 2.31, refused to run, `origin/HEAD` does not say which
     /// branch is the default, submodules are involved, git was told to ignore changes to
-    /// some files, or the checkout does not track the project.
+    /// some files or to look at another directory, or the checkout does not track the project.
     Unknown,
 }
 
@@ -198,6 +198,11 @@ fn is_long_lived(branch: &str, base: &str) -> bool {
 }
 
 fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
+    // `core.worktree` can make git look at another directory than this one.
+    let top = git(root, &["rev-parse", "--show-toplevel"])?;
+    if Path::new(&top).canonicalize().ok()? != root.canonicalize().ok()? {
+        return Some(MergeState::Unknown);
+    }
     // `status` would run git inside submodules with their own config, and a submodule's
     // state says nothing about the project that contains it.
     let superproject = git(root, &["rev-parse", "--show-superproject-working-tree"])?;
@@ -456,6 +461,21 @@ pub(crate) mod tests {
         let d = repo("no-origin-head");
         merge_topic(&d);
         run(&d, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        assert_eq!(inspect(&d).state, MergeState::Unknown);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn config_that_points_git_elsewhere_is_not_trusted() {
+        let d = repo("elsewhere");
+        merge_topic(&d);
+        let other = d.join("target/copy");
+        std::fs::create_dir_all(&other).unwrap();
+        for f in ["Cargo.toml", ".gitignore"] {
+            std::fs::copy(d.join(f), other.join(f)).unwrap();
+        }
+        run(&d, &["config", "core.worktree", other.to_str().unwrap()]);
+        std::fs::write(d.join("new.rs"), "").unwrap();
         assert_eq!(inspect(&d).state, MergeState::Unknown);
         std::fs::remove_dir_all(&d).unwrap();
     }
