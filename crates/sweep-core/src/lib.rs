@@ -1,6 +1,7 @@
 //! Core of disk-sweep: parallel scanning, rule-based classification, and plan/apply.
 //! Platform specifics live behind [`platform::Platform`].
 
+pub mod git;
 pub mod index;
 pub mod model;
 pub mod overview;

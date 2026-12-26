@@ -26,6 +26,7 @@ description: Free disk space safely with the disk-sweep CLI. Use when the user a
    Repeat scans reuse an index (FSEvents on macOS) and take seconds. Use `--refresh` if numbers look stale.
 3. **List candidates.** `disk-sweep candidates --human` (add `--all-users` under sudo for every account).
    For code folders: `disk-sweep projects ~/code --min-idle-days 30`.
+   For git worktrees, prefer `--merged-only` over age: it lists only clean checkouts whose branch was merged (run `git fetch` first; squash merges are not recognised). To plan them: `disk-sweep plan --projects ~/code --project-merged-only --rule project:rust:target`.
 4. **Decide with the human.** Explain each group in plain words:
    - `status.state: ready`, `login_risk: none`, `regenerable: true`: safe; rebuilt automatically.
    - `blocked_running`: the related app is open. Ask the human to quit it first; deleting now would not free open files.

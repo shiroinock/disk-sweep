@@ -58,7 +58,11 @@ fn tools(allow_apply: bool) -> Value {
         ),
         (
             "project_min_idle_days",
-            json!({"type": "integer", "description": "Only projects idle this long (default 30)."}),
+            json!({"type": "integer", "description": "Only projects idle this long (default 30, or 0 with project_merged_only)."}),
+        ),
+        (
+            "project_merged_only",
+            json!({"type": "boolean", "description": "Only clean git checkouts whose branch was merged into origin's default branch. The rest is listed in `excluded` with the reason in git.state. Checked again when applying."}),
         ),
     ] {
         plan_props[k] = v;
@@ -71,7 +75,9 @@ fn tools(allow_apply: bool) -> Value {
         }, &[]), "annotations": {"readOnlyHint": true}}),
         json!({"name": "projects", "description": "Build artifacts (node_modules, target, .venv, ...) in project folders, with days since the project was last touched.", "inputSchema": schema(json!({
             "root": {"type": "string", "description": "Where to search (default: home)."},
-            "max_depth": {"type": "integer"}, "min_idle_days": {"type": "integer"}, "min_mb": {"type": "integer"}
+            "max_depth": {"type": "integer"}, "min_idle_days": {"type": "integer"},
+            "merged_only": {"type": "boolean", "description": "Only clean checkouts whose branch was merged into origin's default branch. The rest is listed in `excluded` with the reason in git.state."},
+            "min_mb": {"type": "integer"}
         }), &[]), "annotations": {"readOnlyHint": true}}),
         json!({"name": "make_plan", "description": "Freeze a deletion plan to a file. Deletes nothing. Returns the list and the exact command for the human to apply it.", "inputSchema": schema(plan_props, &[])}),
         json!({"name": "doctor", "description": "Check the installation: version, binary path, Full Disk Access, scan index, and which agents have the skill and MCP server set up.", "inputSchema": schema(json!({}), &[]), "annotations": {"readOnlyHint": true}}),

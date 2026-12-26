@@ -79,6 +79,11 @@ pub fn exe() -> PathBuf {
         if let Some(p) = which(SERVER) {
             return p;
         }
+        // The Nix package wraps the binary to add its runtime programs to PATH.
+        let wrapper = real.with_file_name(SERVER);
+        if wrapper.is_file() {
+            return wrapper;
+        }
     }
     real
 }

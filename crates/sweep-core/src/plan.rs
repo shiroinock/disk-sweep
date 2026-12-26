@@ -27,6 +27,9 @@ pub struct PlanItem {
     pub login_risk: LoginRisk,
     pub dev: u64,
     pub ino: u64,
+    /// Chosen because its checkout was merged; `apply` checks that this still holds.
+    #[serde(default)]
+    pub require_merged: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -52,7 +55,7 @@ fn default_risk() -> LoginRisk {
     LoginRisk::None
 }
 
-fn selected(c: &Candidate, s: &Selection) -> bool {
+pub fn selected(c: &Candidate, s: &Selection) -> bool {
     if c.status != CandidateStatus::Ready
         || c.action == Action::Keep
         || c.login_risk > s.max_login_risk
@@ -85,6 +88,7 @@ pub fn make_plan(eval: &Evaluation, sel: &Selection, homes: &[PathBuf]) -> Plan 
                 login_risk: c.login_risk,
                 dev: m.dev(),
                 ino: m.ino(),
+                require_merged: false,
             })
         })
         .collect();
@@ -146,6 +150,15 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
                 reason,
             })
         };
+        // Before the check for running programs, which has to be as close to the removal as
+        // possible: reading the history takes a while.
+        if item.require_merged && !item.path.parent().is_some_and(crate::git::is_merged) {
+            skip(
+                &mut rep,
+                "checkout is no longer clean and merged into the default branch".into(),
+            );
+            continue;
+        }
         let live_c = if item.rule_id.starts_with("project:") {
             crate::projects::revalidate(&item.path, &item.rule_id)
         } else {
@@ -283,6 +296,29 @@ mod tests {
         remove_contents(&d.join("cache"), &[d.join("cache/profile/Default")]).unwrap();
         assert!(!d.join("cache/junk").exists());
         assert!(d.join("cache/profile/Default").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn apply_rechecks_that_the_checkout_is_merged() {
+        use crate::git::tests::{merge_topic, repo, run};
+        let d = repo("apply");
+        merge_topic(&d);
+        let live = Evaluation {
+            candidates: crate::projects::find(&d, 2, 0)
+                .into_iter()
+                .map(|a| a.candidate)
+                .collect(),
+            protected: vec![],
+        };
+        let mut plan = make_plan(&live, &Selection::default(), &[]);
+        plan.items[0].require_merged = true;
+        assert_eq!(apply(&plan, &live, &[], true).removed.len(), 1);
+
+        // Work resumed between planning and applying.
+        run(&d, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        assert_eq!(apply(&plan, &live, &[], false).skipped.len(), 1);
+        assert!(d.join("target").exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
