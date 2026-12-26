@@ -261,12 +261,14 @@ fn users_of(artifact: &Path, running: &[PathBuf]) -> Vec<String> {
     users
 }
 
+/// Without `running`, looks for running programs itself, after measuring the size: that can
+/// take long enough for something to start in the meantime.
 fn to_candidate(
     project: &Path,
     t: &ProjectType,
     artifact: &Path,
     home: &Path,
-    running: &[PathBuf],
+    running: Option<&[PathBuf]>,
 ) -> ProjectArtifact {
     let (bytes, _) = size_of(artifact);
     let now = std::time::SystemTime::now()
@@ -278,7 +280,10 @@ fn to_candidate(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let users = users_of(artifact, running);
+    let users = match running {
+        Some(running) => users_of(artifact, running),
+        None => users_of(artifact, &running_executables()),
+    };
     ProjectArtifact {
         candidate: Candidate {
             rule_id: format!("project:{}:{}", t.id, name),
@@ -311,7 +316,7 @@ pub fn find(root: &Path, max_depth: usize, min_idle_days: u64) -> Vec<ProjectArt
     let running = running_executables();
     let mut v: Vec<ProjectArtifact> = raw
         .par_iter()
-        .map(|(proj, t, art)| to_candidate(proj, t, art, root, &running))
+        .map(|(proj, t, art)| to_candidate(proj, t, art, root, Some(&running)))
         .filter(|a| a.idle_days >= min_idle_days)
         .collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.candidate.bytes));
@@ -353,7 +358,7 @@ pub fn revalidate(path: &Path, rule_id: &str) -> Option<Candidate> {
         .find(|t| {
             t.artifacts.contains(&name.as_str()) && rule_id == format!("project:{}:{}", t.id, name)
         })
-        .map(|t| to_candidate(project, t, path, project, &running_executables()).candidate)
+        .map(|t| to_candidate(project, t, path, project, None).candidate)
 }
 
 #[cfg(test)]
@@ -431,7 +436,7 @@ mod tests {
             assert!(cargo_is_building(&target), "{file}");
             // The same directory can also be listed as Maven output.
             let maven = PROJECT_TYPES.iter().find(|t| t.id == "maven").unwrap();
-            let c = to_candidate(&d, maven, &target, &d, &[]).candidate;
+            let c = to_candidate(&d, maven, &target, &d, Some(&[])).candidate;
             assert_ne!(c.status, CandidateStatus::Ready);
         }
         std::fs::remove_dir_all(&d).unwrap();
