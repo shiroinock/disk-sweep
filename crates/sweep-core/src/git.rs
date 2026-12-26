@@ -3,6 +3,8 @@
 
 use crate::platform::find_program;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,8 +28,9 @@ pub enum MergeState {
     /// Only files with a content filter such as Git LFS look changed. Filters are not run
     /// here, so it is unclear whether they really are.
     FiltersNotRun,
-    /// git is missing or older than 2.31, refused to run, there is no default branch to compare with,
-    /// submodules are involved, or the checkout does not track the project.
+    /// git is missing or older than 2.31, refused to run, `origin/HEAD` does not say which
+    /// branch is the default, submodules are involved, git was told to ignore changes to
+    /// some files, or the checkout does not track the project.
     Unknown,
 }
 
@@ -131,14 +134,31 @@ fn points_to(root: &Path, name: &str, prefix: &str) -> Option<String> {
     full.strip_prefix(prefix).map(str::to_string)
 }
 
+/// Only what `origin/HEAD` says: a branch called `main` need not be the default one.
 fn default_branch(root: &Path) -> Option<String> {
-    points_to(root, "refs/remotes/origin/HEAD", "refs/remotes/")
-        .into_iter()
-        .chain(["origin/main".to_string(), "origin/master".to_string()])
-        .find(|r| {
-            let full = format!("refs/remotes/{r}");
-            git(root, &["rev-parse", "-q", "--verify", &full]).is_some()
-        })
+    points_to(root, "refs/remotes/origin/HEAD", "refs/remotes/").filter(|r| {
+        let full = format!("refs/remotes/{r}");
+        git(root, &["rev-parse", "-q", "--verify", &full]).is_some()
+    })
+}
+
+/// Whether `status` may stay silent about edits, because files are marked `assume-unchanged`
+/// or `skip-worktree`. Sparse checkouts mark the files they leave out; those do not exist.
+fn hides_changes(root: &Path) -> Option<bool> {
+    let files = git_bytes(root, &[], &["ls-files", "-v", "-z"])?;
+    Some(files.split(|b| *b == 0).any(|entry| {
+        match entry {
+            [tag, b' ', path @ ..] => {
+                tag.is_ascii_lowercase()
+                    || *tag == b'S'
+                        && root
+                            .join(OsStr::from_bytes(path))
+                            .symlink_metadata()
+                            .is_ok()
+            }
+            _ => false,
+        }
+    }))
 }
 
 pub fn inspect(root: &Path) -> GitInfo {
@@ -202,6 +222,9 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
         } else {
             MergeState::Dirty
         });
+    }
+    if hides_changes(root)? {
+        return Some(MergeState::Unknown);
     }
     let base = format!("refs/remotes/{base}");
     let ahead = git(root, &["rev-list", "--count", &format!("{base}..HEAD")])?;
@@ -350,6 +373,14 @@ pub(crate) mod tests {
         run(&d, &["add", "."]);
         run(&d, &["commit", "-qm", "init"]);
         run(&d, &["update-ref", "refs/remotes/origin/main", "main"]);
+        run(
+            &d,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
         run(&d, &["checkout", "-qb", "topic"]);
         run(&d, &["commit", "-q", "--allow-empty", "-m", "work"]);
         d
@@ -417,6 +448,37 @@ pub(crate) mod tests {
 
         run(&d, &["update-ref", "-d", "refs/remotes/origin/main"]);
         assert_eq!(state(), MergeState::Unknown);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn does_not_guess_the_default_branch() {
+        let d = repo("no-origin-head");
+        merge_topic(&d);
+        run(&d, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        assert_eq!(inspect(&d).state, MergeState::Unknown);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn files_with_hidden_changes_are_not_trusted() {
+        let d = repo("hidden");
+        merge_topic(&d);
+        for (on, off) in [
+            ("--assume-unchanged", "--no-assume-unchanged"),
+            ("--skip-worktree", "--no-skip-worktree"),
+        ] {
+            run(&d, &["update-index", on, "Cargo.toml"]);
+            std::fs::write(d.join("Cargo.toml"), "# local").unwrap();
+            assert_eq!(inspect(&d).state, MergeState::Unknown, "{on}");
+            std::fs::write(d.join("Cargo.toml"), "").unwrap();
+            run(&d, &["update-index", off, "Cargo.toml"]);
+            assert_eq!(inspect(&d).state, MergeState::Merged, "{off}");
+        }
+        // Left out by a sparse checkout.
+        run(&d, &["update-index", "--skip-worktree", "Cargo.toml"]);
+        std::fs::remove_file(d.join("Cargo.toml")).unwrap();
+        assert_eq!(inspect(&d).state, MergeState::Merged);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

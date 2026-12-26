@@ -169,6 +169,14 @@ pub struct ProjectArgs {
     pub min_mb: Option<u64>,
 }
 
+fn excluded_json(a: &projects::ProjectArtifact) -> Value {
+    json!({
+        "path": a.candidate.path,
+        "size": human(a.candidate.bytes),
+        "git": a.git,
+    })
+}
+
 pub fn projects(a: &ProjectArgs) -> Result<Value> {
     let root = a.root.clone().unwrap_or_else(platform::current_home);
     let min = a.min_mb.unwrap_or(10) << 20;
@@ -204,11 +212,7 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
             v
         }).collect::<Vec<_>>(),
         // Why `merged_only` left something out.
-        "excluded": excluded.iter().map(|a| json!({
-            "path": a.candidate.path,
-            "size": human(a.candidate.bytes),
-            "git": a.git,
-        })).collect::<Vec<_>>(),
+        "excluded": excluded.iter().map(excluded_json).collect::<Vec<_>>(),
     }))
 }
 
@@ -239,10 +243,17 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
     let min_idle_days =
         a.project_min_idle_days
             .unwrap_or(if a.project_merged_only { 0 } else { 30 });
+    let mut excluded = Vec::new();
     for root in &a.project_roots {
         let mut found = projects::find(root, 6, min_idle_days);
         if a.project_merged_only {
-            found = projects::split_merged(found).0;
+            let (merged, rest) = projects::split_merged(found);
+            found = merged;
+            // Only what would be in the plan if its checkout were merged.
+            excluded.extend(
+                rest.into_iter()
+                    .filter(|x| plan::selected(&x.candidate, &a.selection)),
+            );
         }
         eval.candidates
             .extend(found.into_iter().map(|x| x.candidate));
@@ -267,6 +278,8 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
         "total": human(plan.total_bytes),
         "total_bytes": plan.total_bytes,
         "paths": plan.items.iter().map(|i| json!({"path": i.path, "size": human(i.bytes), "rule": i.rule_id})).collect::<Vec<_>>(),
+        // Why `project_merged_only` left something out.
+        "excluded": excluded.iter().map(excluded_json).collect::<Vec<_>>(),
         "apply_command": cmd,
         "next_step": "Show this list to the human. Applying deletes permanently; only run apply after they approve, or let them run apply_command themselves.",
     }))
@@ -350,6 +363,18 @@ pub fn render_human(v: &Value) -> String {
             }
         }
     }
+    if let Some(arr) = v.get("paths").and_then(|a| a.as_array()) {
+        for c in arr {
+            s.push_str(&format!(
+                "{:>9}  {}\n",
+                c["size"].as_str().unwrap_or(""),
+                c["path"].as_str().unwrap_or("")
+            ));
+        }
+        if let Some(cmd) = v.get("apply_command").and_then(|x| x.as_str()) {
+            s.push_str(&format!("\napply with:\n  {cmd}\n"));
+        }
+    }
     if let Some(arr) = v.get("excluded").and_then(|a| a.as_array()) {
         if !arr.is_empty() {
             s.push_str("\nkept (not known to be merged):\n");
@@ -361,18 +386,6 @@ pub fn render_human(v: &Value) -> String {
                 c["git"]["state"].as_str().unwrap_or("not_git"),
                 c["path"].as_str().unwrap_or("")
             ));
-        }
-    }
-    if let Some(arr) = v.get("paths").and_then(|a| a.as_array()) {
-        for c in arr {
-            s.push_str(&format!(
-                "{:>9}  {}\n",
-                c["size"].as_str().unwrap_or(""),
-                c["path"].as_str().unwrap_or("")
-            ));
-        }
-        if let Some(cmd) = v.get("apply_command").and_then(|x| x.as_str()) {
-            s.push_str(&format!("\napply with:\n  {cmd}\n"));
         }
     }
     if let Some(arr) = v.get("unmeasured").and_then(|a| a.as_array()) {

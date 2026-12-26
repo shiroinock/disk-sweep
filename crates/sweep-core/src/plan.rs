@@ -55,7 +55,7 @@ fn default_risk() -> LoginRisk {
     LoginRisk::None
 }
 
-fn selected(c: &Candidate, s: &Selection) -> bool {
+pub fn selected(c: &Candidate, s: &Selection) -> bool {
     if c.status != CandidateStatus::Ready
         || c.action == Action::Keep
         || c.login_risk > s.max_login_risk
@@ -150,6 +150,15 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
                 reason,
             })
         };
+        // Before the check for running programs, which has to be as close to the removal as
+        // possible: reading the history takes a while.
+        if item.require_merged && !item.path.parent().is_some_and(crate::git::is_merged) {
+            skip(
+                &mut rep,
+                "checkout is no longer clean and merged into the default branch".into(),
+            );
+            continue;
+        }
         let live_c = if item.rule_id.starts_with("project:") {
             crate::projects::revalidate(&item.path, &item.rule_id)
         } else {
@@ -176,13 +185,6 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
                 skip(&mut rep, format!("stat failed: {e}"));
                 continue;
             }
-        }
-        if item.require_merged && !item.path.parent().is_some_and(crate::git::is_merged) {
-            skip(
-                &mut rep,
-                "checkout is no longer clean and merged into the default branch".into(),
-            );
-            continue;
         }
         if let Err(e) = sanity_check(&item.path, homes) {
             skip(&mut rep, format!("refused: {e}"));

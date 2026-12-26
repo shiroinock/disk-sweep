@@ -62,7 +62,7 @@ fn tools(allow_apply: bool) -> Value {
         ),
         (
             "project_merged_only",
-            json!({"type": "boolean", "description": "Only clean git checkouts whose branch was merged into origin's default branch. Checked again when applying."}),
+            json!({"type": "boolean", "description": "Only clean git checkouts whose branch was merged into origin's default branch. The rest is listed in `excluded` with the reason in git.state. Checked again when applying."}),
         ),
     ] {
         plan_props[k] = v;
