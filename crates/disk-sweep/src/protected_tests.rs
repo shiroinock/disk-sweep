@@ -145,6 +145,9 @@ fn git(dir: &Path, args: &str) {
 
 impl Fake {
     fn new(tag: &str) -> Self {
+        // It names a folder outside the made-up home.
+        static ENV: std::sync::Once = std::sync::Once::new();
+        ENV.call_once(|| std::env::remove_var("XDG_CONFIG_HOME"));
         let dir = std::env::temp_dir()
             .canonicalize()
             .unwrap()
