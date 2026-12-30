@@ -1,0 +1,15 @@
+# Whatever opens a file or folder has to pass `sweep_core::guard`, which keeps out of the
+# locations that make macOS ask for permission. Allow one of these only where the path cannot
+# lead to such a location, and say why.
+disallowed-methods = [
+  { path = "std::fs::read_dir", reason = "use guard::Scope::read_dir" },
+  { path = "std::path::Path::read_dir", reason = "use guard::Scope::read_dir" },
+  { path = "std::fs::canonicalize", reason = "use Guard::canonicalize" },
+  { path = "std::path::Path::canonicalize", reason = "use Guard::canonicalize" },
+  { path = "std::fs::File::open", reason = "use Guard::open" },
+  { path = "std::fs::read", reason = "use Guard::read" },
+  { path = "std::fs::read_to_string", reason = "use Guard::read_to_string" },
+  { path = "std::fs::remove_dir_all", reason = "only plan::apply deletes, through guard::Scope" },
+  { path = "glob::glob", reason = "use rules::matches" },
+  { path = "glob::glob_with", reason = "use rules::matches" },
+]

@@ -32,6 +32,8 @@ pub enum DenyReason {
     /// OS privacy protection (EPERM, e.g. macOS TCC). May stay unreadable even with sudo.
     Privacy,
     Other,
+    /// Left alone, because macOS would ask the human. Reported apart from what failed.
+    Protected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

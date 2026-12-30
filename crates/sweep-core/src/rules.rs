@@ -1,3 +1,4 @@
+use crate::guard::{Blocked, Guard, Os};
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
 use crate::outlook::{self, Reuse};
 use crate::platform::{Platform, Running};
@@ -68,13 +69,13 @@ pub fn parse_rules(src: &str, origin: &str) -> Result<Vec<Rule>> {
     Ok(f.rules)
 }
 
-pub fn load_rules(extra_dirs: &[PathBuf]) -> Result<Vec<Rule>> {
+pub fn load_rules(guard: &Guard, extra_dirs: &[PathBuf]) -> Result<Vec<Rule>> {
     let mut out = Vec::new();
     for (name, src) in BUILTIN {
         out.extend(parse_rules(src, name)?);
     }
     for dir in extra_dirs {
-        let Ok(rd) = std::fs::read_dir(dir) else {
+        let Ok(rd) = guard.enter(dir)?.read_dir(dir) else {
             continue;
         };
         let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
@@ -83,18 +84,18 @@ pub fn load_rules(extra_dirs: &[PathBuf]) -> Result<Vec<Rule>> {
             .into_iter()
             .filter(|f| f.extension().map(|e| e == "toml").unwrap_or(false))
         {
-            let src = std::fs::read_to_string(&f)?;
+            guard.enter(&f)?;
+            let src = guard.read_to_string(&f)?;
             out.extend(parse_rules(&src, &f.to_string_lossy())?);
         }
     }
     Ok(out)
 }
 
-fn current_os() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
+fn os_name(os: Os) -> &'static str {
+    match os {
+        Os::MacOs => "macos",
+        Os::Other => "linux",
     }
 }
 
@@ -144,8 +145,80 @@ fn drop_latest(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-/// Expand every rule against every home and return matching existing paths.
-pub fn matches(rule: &Rule, homes: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+/// Existing paths for a pattern without `~`. `blocked` gets those that were not looked at.
+fn expand_glob(guard: &Guard, pattern: &str, blocked: &mut dyn FnMut(Blocked)) -> Vec<PathBuf> {
+    if !guard.active() {
+        // Nothing is off limits.
+        #[allow(clippy::disallowed_methods)]
+        return glob::glob(pattern)
+            .map(|g| g.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default();
+    }
+    let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
+    let mut out = Vec::new();
+    let start = if pattern.starts_with('/') {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    walk_pattern(guard, &start, &parts, blocked, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Like `glob`, which would open every folder on the way, but stops at protected ones.
+fn walk_pattern(
+    guard: &Guard,
+    at: &Path,
+    rest: &[&str],
+    blocked: &mut dyn FnMut(Blocked),
+    out: &mut Vec<PathBuf>,
+) {
+    let whole = || rest.iter().fold(at.to_path_buf(), |p, r| p.join(r));
+    let Some((first, rest_after)) = rest.split_first() else {
+        match guard.try_enter(at) {
+            Ok(_) if std::fs::metadata(at).is_ok() => out.push(at.to_path_buf()),
+            Ok(_) => {}
+            Err(b) => blocked(Blocked {
+                path: at.to_path_buf(),
+                ..b
+            }),
+        }
+        return;
+    };
+    if !first.contains(['*', '?', '[']) {
+        return walk_pattern(guard, &at.join(first), rest_after, blocked, out);
+    }
+    let scope = match guard.try_enter(at) {
+        Ok(s) => s,
+        Err(b) => return blocked(Blocked { path: whole(), ..b }),
+    };
+    let Ok(pattern) = glob::Pattern::new(first) else {
+        return;
+    };
+    if *first == "**" {
+        walk_pattern(guard, at, rest_after, blocked, out);
+    }
+    for e in scope.read_dir(at).into_iter().flatten().flatten() {
+        if *first == "**" {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                walk_pattern(guard, &e.path(), rest, blocked, out);
+            }
+        } else if pattern.matches(&e.file_name().to_string_lossy()) {
+            walk_pattern(guard, &e.path(), rest_after, blocked, out);
+        }
+    }
+}
+
+/// Expand every rule against every home and return matching existing paths, and those that
+/// were not looked at.
+pub fn matches(
+    guard: &Guard,
+    rule: &Rule,
+    homes: &[PathBuf],
+) -> (Vec<(PathBuf, PathBuf)>, Vec<Blocked>) {
+    let mut left_out = Vec::new();
     let excludes: Vec<glob::Pattern> = rule
         .exclude
         .iter()
@@ -158,9 +231,7 @@ pub fn matches(rule: &Rule, homes: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
                 continue; // absolute paths are expanded once
             }
             let expanded = expand(pat, home);
-            let mut found: Vec<PathBuf> = glob::glob(&expanded)
-                .map(|g| g.filter_map(|r| r.ok()).collect())
-                .unwrap_or_default();
+            let mut found = expand_glob(guard, &expanded, &mut |b| left_out.push(b));
             found.retain(|p| {
                 let name = p
                     .file_name()
@@ -174,7 +245,7 @@ pub fn matches(rule: &Rule, homes: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
             out.extend(found.into_iter().map(|p| (p, home.clone())));
         }
     }
-    out
+    (out, left_out)
 }
 
 pub struct Evaluation {
@@ -184,39 +255,62 @@ pub struct Evaluation {
 }
 
 pub fn evaluate(
+    guard: &Guard,
     rules: &[Rule],
     homes: &[PathBuf],
     platform: &dyn Platform,
     running: &Running,
 ) -> Evaluation {
-    let os = current_os();
+    let os = os_name(platform.os());
     let active: Vec<&Rule> = rules
         .iter()
         .filter(|r| r.platforms.is_empty() || r.platforms.iter().any(|p| p == os))
         .collect();
 
-    let mut protected: Vec<PathBuf> = active
+    // Homes that are off limits as a whole are one entry each, not one per rule.
+    let homes: Vec<PathBuf> = homes
         .iter()
-        .filter(|r| r.action == Action::Keep)
-        .flat_map(|r| matches(r, homes).into_iter().map(|(p, _)| p))
+        .filter(|h| guard.enter(h).is_ok())
+        .cloned()
         .collect();
+    // Rules without `~` do not need a home.
+    let no_home = [PathBuf::from("/")];
+    let mut protected: Vec<PathBuf> = Vec::new();
+    let mut jobs: Vec<(&Rule, PathBuf, PathBuf)> = Vec::new();
+    for r in active {
+        let (found, left_out) = if homes.is_empty() {
+            let mut r = r.clone();
+            r.paths.retain(|p| !p.starts_with("~/"));
+            matches(guard, &r, &no_home)
+        } else {
+            matches(guard, r, &homes)
+        };
+        if r.action == Action::Keep {
+            protected.extend(found.iter().map(|(p, _)| p.clone()));
+            // Kept, whether or not there is anything.
+            protected.extend(left_out.iter().map(|b| b.path.clone()));
+        }
+        for b in left_out {
+            guard.leave_out(&b.path, b.place, Some(&r.id));
+        }
+        jobs.extend(found.into_iter().map(|(p, h)| (r, p, h)));
+    }
     protected.sort();
     protected.dedup();
 
-    let jobs: Vec<(&Rule, PathBuf, PathBuf)> = active
-        .iter()
-        .flat_map(|r| matches(r, homes).into_iter().map(move |(p, h)| (*r, p, h)))
-        .collect();
-
     let mut candidates: Vec<Candidate> = jobs
         .par_iter()
-        .map(|(rule, path, home)| {
-            let m = measure(path);
+        .filter_map(|(rule, path, home)| {
+            let m = measure(&guard.enter(path).ok()?);
             let bytes = m.bytes;
             let shields_protected =
                 rule.action == Action::Delete && protected.iter().any(|p| p.starts_with(path));
             let status = if rule.action == Action::Keep || shields_protected {
                 CandidateStatus::Protected
+            } else if m.protected {
+                CandidateStatus::Unreadable {
+                    hint: outlook::PROTECTED.into(),
+                }
             } else if let Some(reason) = m.denied.filter(|_| bytes == 0) {
                 CandidateStatus::Unreadable {
                     hint: platform.deny_hint(path, reason).0,
@@ -252,7 +346,7 @@ pub fn evaluate(
             };
             let unused_days = m.last_used.map(days_since);
             c.outlook = Some(outlook::for_cache(&c, rule.reuse, unmeasured, unused_days));
-            c
+            Some(c)
         })
         .collect();
 
@@ -269,10 +363,11 @@ pub fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::tests::open_guard;
 
     #[test]
     fn builtin_rules_parse() {
-        let rules = load_rules(&[]).unwrap();
+        let rules = load_rules(open_guard(), &[]).unwrap();
         assert!(rules.len() > 10);
         let mut ids: Vec<_> = rules.iter().map(|r| &r.id).collect();
         let n = ids.len();
@@ -305,7 +400,7 @@ mod tests {
         let outlook = || {
             let platform = &crate::platform::GenericPlatform;
             let homes = [home.clone()];
-            let mut eval = evaluate(&rules, &homes, platform, &Running::default());
+            let mut eval = evaluate(open_guard(), &rules, &homes, platform, &Running::default());
             assert_eq!(eval.candidates.len(), 1);
             let o = eval.candidates.remove(0).outlook.unwrap();
             (o.verdict, o.why)

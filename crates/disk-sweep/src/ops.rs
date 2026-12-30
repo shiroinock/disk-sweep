@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use sweep_core::guard::{Guard, HOW_TO_INCLUDE};
 use sweep_core::host::Gh;
 use sweep_core::model::{CandidateStatus, LoginRisk};
 use sweep_core::outlook::{Verdict, STALE_DAYS};
@@ -43,6 +44,35 @@ pub fn human(b: u64) -> String {
     }
 }
 
+/// `homes`: other folders to treat as homes.
+pub fn guard(p: &dyn Platform, homes: &[PathBuf], include_protected: bool) -> Guard {
+    Guard::new(p.os(), &p.home(), homes, include_protected)
+}
+
+/// Says what was left alone. Every operation that looks at the disk returns through here.
+pub fn with_left_out(mut v: Value, guard: &Guard) -> Value {
+    let places = guard.left_out();
+    if !places.is_empty() {
+        v["not_measured"] = json!({
+            "count": places.len(),
+            "reason": "not measured (macOS protects these locations)",
+            "note": "These locations were neither opened nor listed, so totals are lower bounds.",
+            "how_to_include": HOW_TO_INCLUDE,
+            "places": places,
+        });
+        if let Some(sum) = v.get_mut("summary").and_then(|s| s.as_object_mut()) {
+            sum.insert("at_least".into(), json!(true));
+        }
+    }
+    v
+}
+
+/// Refuses to write a result to a protected location, before any work is done.
+pub fn check_output(p: &dyn Platform, file: &Path, include_protected: bool) -> Result<()> {
+    guard(p, &[], include_protected).enter(file)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ScanArgs {
@@ -54,6 +84,8 @@ pub struct ScanArgs {
     pub max_age_hours: Option<u64>,
     /// Return what is known after this long. Default: no limit.
     pub max_seconds: Option<u64>,
+    /// Also look where macOS may ask for permission. Only when the human asked for it.
+    pub include_protected: bool,
 }
 
 impl ScanArgs {
@@ -80,7 +112,8 @@ impl ScanArgs {
 }
 
 pub fn overview(p: &dyn Platform, a: &ScanArgs) -> Result<Value> {
-    let ov = overview::overview(p, &a.options());
+    let guard = guard(p, &[], a.include_protected);
+    let ov = overview::overview(&guard, p, &a.options());
     let mut v = serde_json::to_value(&ov)?;
     v["summary"] = json!({
         "used": ov.volume.as_ref().map(|x| human(x.used_bytes)),
@@ -89,15 +122,16 @@ pub fn overview(p: &dyn Platform, a: &ScanArgs) -> Result<Value> {
         "measured": human(ov.measured_bytes),
         "unaccounted": human(ov.unaccounted_bytes),
     });
-    Ok(v)
+    Ok(with_left_out(v, &guard))
 }
 
 pub fn scan(p: &dyn Platform, a: &ScanArgs) -> Result<Value> {
     let path = a.path.clone().context("`path` is required")?;
-    let rep = sweep_core::scan::scan(&path, &a.options(), p);
+    let guard = guard(p, &[], a.include_protected);
+    let rep = sweep_core::scan::scan(&guard.enter(&path)?, &a.options(), p);
     let mut v = serde_json::to_value(&rep)?;
     v["summary"] = json!({ "total": human(rep.root.bytes), "files": rep.root.files });
-    Ok(v)
+    Ok(with_left_out(v, &guard))
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -109,6 +143,8 @@ pub struct TargetArgs {
     pub homes: Vec<PathBuf>,
     /// Extra rule pack directories.
     pub rules_dirs: Vec<PathBuf>,
+    /// Also look where macOS may ask for permission. Only when the human asked for it.
+    pub include_protected: bool,
 }
 
 impl TargetArgs {
@@ -118,25 +154,29 @@ impl TargetArgs {
         } else if self.all_users {
             p.user_homes()
         } else {
-            vec![platform::current_home()]
+            vec![p.home()]
         }
     }
 
-    pub fn rules_dirs(&self) -> Vec<PathBuf> {
+    pub fn rules_dirs(&self, p: &dyn Platform) -> Vec<PathBuf> {
         let mut v = self.rules_dirs.clone();
         let cfg = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .unwrap_or_else(|| platform::current_home().join(".config"));
+            .unwrap_or_else(|| p.home().join(".config"));
         v.push(cfg.join("disk-sweep/rules"));
         v
     }
 }
 
-pub fn evaluate(p: &dyn Platform, t: &TargetArgs) -> Result<(Evaluation, Vec<PathBuf>)> {
-    let rules = rules::load_rules(&t.rules_dirs())?;
+pub fn evaluate(
+    guard: &Guard,
+    p: &dyn Platform,
+    t: &TargetArgs,
+) -> Result<(Evaluation, Vec<PathBuf>)> {
+    let rules = rules::load_rules(guard, &t.rules_dirs(p))?;
     let homes = t.homes(p);
     let running = p.running();
-    Ok((rules::evaluate(&rules, &homes, p, &running), homes))
+    Ok((rules::evaluate(guard, &rules, &homes, p, &running), homes))
 }
 
 /// Sizes per verdict, so that the listing starts with what it advises.
@@ -153,7 +193,8 @@ fn by_outlook<'a>(list: impl Iterator<Item = &'a sweep_core::Candidate>) -> Valu
 }
 
 pub fn candidates(p: &dyn Platform, t: &TargetArgs, min_bytes: u64) -> Result<Value> {
-    let (eval, homes) = evaluate(p, t)?;
+    let guard = guard(p, &t.homes(p), t.include_protected);
+    let (eval, homes) = evaluate(&guard, p, t)?;
     let list: Vec<_> = eval
         .candidates
         .iter()
@@ -167,7 +208,7 @@ pub fn candidates(p: &dyn Platform, t: &TargetArgs, min_bytes: u64) -> Result<Va
     });
     let blocked = sum(&|c| matches!(c.status, CandidateStatus::BlockedRunning { .. }));
     let non_regen = sum(&|c| c.status == CandidateStatus::Ready && !c.regenerable);
-    Ok(json!({
+    let v = json!({
         "homes": homes,
         "summary": {
             "safe_ready": human(ready),
@@ -180,7 +221,8 @@ pub fn candidates(p: &dyn Platform, t: &TargetArgs, min_bytes: u64) -> Result<Va
             v["size"] = json!(human(c.bytes));
             v
         }).collect::<Vec<_>>(),
-    }))
+    });
+    Ok(with_left_out(v, &guard))
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -193,6 +235,8 @@ pub struct ProjectArgs {
     /// Query github.com about the repositories with `gh`. Only when the human asked for it.
     pub ask_host: bool,
     pub min_mb: Option<u64>,
+    /// Also look where macOS may ask for permission. Only when the human asked for it.
+    pub include_protected: bool,
 }
 
 /// For what `merged_only` left out.
@@ -215,17 +259,19 @@ fn left_out_json(c: &sweep_core::Candidate) -> Value {
     })
 }
 
-pub fn projects(a: &ProjectArgs) -> Result<Value> {
-    let root = a.root.clone().unwrap_or_else(platform::current_home);
+pub fn projects(p: &dyn Platform, a: &ProjectArgs) -> Result<Value> {
+    let root = a.root.clone().unwrap_or_else(|| p.home());
+    let guard = guard(p, &[], a.include_protected);
+    let scope = guard.enter(&root)?;
     let min = a.min_mb.unwrap_or(10) << 20;
     let max_depth = a.max_depth.unwrap_or(6);
-    let mut found: Vec<_> = projects::find(&root, max_depth, a.min_idle_days.unwrap_or(0))
+    let mut found: Vec<_> = projects::find(&scope, max_depth, a.min_idle_days.unwrap_or(0))
         .into_iter()
         .filter(|p| p.candidate.bytes >= min)
         .collect();
     let stale_days = outlook::stale_days(a.min_idle_days);
     let gh = a.ask_host.then(Gh::find);
-    projects::judge(&mut found, stale_days, gh.as_ref());
+    projects::judge(&guard, &mut found, stale_days, gh.as_ref());
     let (found, excluded) = if a.merged_only {
         projects::split_merged(found)
     } else {
@@ -234,7 +280,7 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
     let mut folders = if a.merged_only {
         Vec::new()
     } else {
-        projects::local_folders(&root, max_depth, stale_days, &platform::current_home())
+        projects::local_folders(&scope, max_depth, stale_days, &p.home())
     };
     folders.retain(|f| f.bytes >= min);
     // `make_plan` refuses anything that is in use, so do not promise it.
@@ -243,7 +289,7 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
         .partition(|p| p.candidate.status == CandidateStatus::Ready);
     let sum =
         |v: &[&projects::ProjectArtifact]| -> u64 { v.iter().map(|p| p.candidate.bytes).sum() };
-    Ok(json!({
+    let v = json!({
         "root": root,
         "summary": {
             "total": human(sum(&ready)),
@@ -264,7 +310,8 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
             v["size"] = json!(human(f.bytes));
             v
         }).collect::<Vec<_>>(),
-    }))
+    });
+    Ok(with_left_out(v, &guard))
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -290,7 +337,18 @@ pub fn default_plan_path() -> PathBuf {
 }
 
 pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
-    let (mut eval, homes) = evaluate(p, &a.target)?;
+    let guard = guard(p, &a.target.homes(p), a.target.include_protected);
+    let out = a.out.clone().unwrap_or_else(default_plan_path);
+    // What the human named is refused with the reason, before any work.
+    for named in a
+        .project_roots
+        .iter()
+        .chain(&a.selection.paths)
+        .chain([&out])
+    {
+        guard.enter(named)?;
+    }
+    let (mut eval, homes) = evaluate(&guard, p, &a.target)?;
     if a.project_merged_only && a.project_roots.is_empty() {
         bail!("project_merged_only needs project_roots (--projects <root>)");
     }
@@ -311,14 +369,14 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
     let mut bases = HashMap::new();
     for root in &a.project_roots {
         // Do not ask about what cannot be in the plan anyway. What was named need not be old.
-        let mut found: Vec<_> = projects::find(root, 6, 0)
+        let mut found: Vec<_> = projects::find(&guard.enter(root)?, 6, 0)
             .into_iter()
             .filter(|x| {
                 x.idle_days >= min_idle_days || a.selection.paths.contains(&x.candidate.path)
             })
             .filter(|x| plan::eligible(&x.candidate, &a.selection))
             .collect();
-        projects::judge(&mut found, stale_days, gh.as_ref());
+        projects::judge(&guard, &mut found, stale_days, gh.as_ref());
         if a.project_merged_only {
             let (merged, rest) = projects::split_merged(found);
             found = merged;
@@ -341,17 +399,19 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
         i.require_merged = a.project_merged_only && i.rule_id.starts_with("project:");
         i.basis = bases.get(&i.path).cloned();
     }
-    let out = a.out.clone().unwrap_or_else(default_plan_path);
     std::fs::write(&out, serde_json::to_vec_pretty(&plan)?)?;
     let needs_sudo = plan.items.iter().any(|i| !writable_parent(&i.path));
     let mut cmd = format!(
         "disk-sweep apply --plan {} --yes",
         platform::shell_quote(&out)
     );
+    if plan.items.iter().any(|i| guard.place(&i.path).is_some()) {
+        cmd.push_str(" --include-protected");
+    }
     if needs_sudo {
         cmd = format!("sudo {cmd}");
     }
-    Ok(json!({
+    let v = json!({
         "plan_file": out,
         "items": plan.items.len(),
         "total": human(plan.total_bytes),
@@ -361,7 +421,8 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
         "excluded": excluded,
         "apply_command": cmd,
         "next_step": "Show this list to the human. Applying deletes permanently; only run apply after they approve, or let them run apply_command themselves.",
-    }))
+    });
+    Ok(with_left_out(v, &guard))
 }
 
 fn writable_parent(p: &Path) -> bool {
@@ -374,8 +435,12 @@ fn writable_parent(p: &Path) -> bool {
 }
 
 pub fn apply(p: &dyn Platform, plan_file: &Path, dry_run: bool, t: &TargetArgs) -> Result<Value> {
+    let reader = guard(p, &t.homes, t.include_protected);
+    reader.enter(plan_file)?;
     let plan: Plan = serde_json::from_slice(
-        &std::fs::read(plan_file).with_context(|| format!("reading {}", plan_file.display()))?,
+        &reader
+            .read(plan_file)
+            .with_context(|| format!("reading {}", plan_file.display()))?,
     )?;
     // Re-evaluate against every home the plan touches, so live rules decide, not the file.
     let mut target = t.clone();
@@ -389,17 +454,18 @@ pub fn apply(p: &dyn Platform, plan_file: &Path, dry_run: bool, t: &TargetArgs) 
                 .collect();
         }
         if target.homes.is_empty() {
-            target.homes.push(platform::current_home());
+            target.homes.push(p.home());
         }
     }
-    let (eval, homes) = evaluate(p, &target)?;
+    let guard = guard(p, &target.homes(p), t.include_protected);
+    let (eval, homes) = evaluate(&guard, p, &target)?;
     let root = p
         .data_roots()
         .into_iter()
         .next()
         .unwrap_or_else(|| PathBuf::from("/"));
     let before = p.volume(&root);
-    let rep = plan::apply(&plan, &eval, &homes, dry_run);
+    let rep = plan::apply(&guard, &plan, &eval, &homes, dry_run);
     let after = if dry_run { None } else { p.volume(&root) };
     let mut v = serde_json::to_value(&rep)?;
     v["summary"] = json!({
@@ -407,11 +473,13 @@ pub fn apply(p: &dyn Platform, plan_file: &Path, dry_run: bool, t: &TargetArgs) 
         "free_before": before.as_ref().map(|x| human(x.free_bytes)),
         "free_after": after.as_ref().map(|x| human(x.free_bytes)),
     });
-    Ok(v)
+    Ok(with_left_out(v, &guard))
 }
 
-pub fn list_rules(t: &TargetArgs) -> Result<Value> {
-    Ok(serde_json::to_value(rules::load_rules(&t.rules_dirs())?)?)
+pub fn list_rules(p: &dyn Platform, t: &TargetArgs) -> Result<Value> {
+    let guard = guard(p, &t.homes, t.include_protected);
+    let rules = rules::load_rules(&guard, &t.rules_dirs(p))?;
+    Ok(serde_json::to_value(rules)?)
 }
 
 fn outlook_line(c: &Value) -> String {
@@ -434,6 +502,14 @@ pub fn render_human(v: &Value) -> String {
     // `overview` says so at the top, `scan` at the root of its tree.
     if v["incomplete"] == true || v["root"]["incomplete"] == true {
         s.push_str("INCOMPLETE: time ran out, so the sizes below are lower bounds.\n");
+    }
+    let left_out = &v["not_measured"];
+    // `setup` and `doctor` have no sizes.
+    let sizes = v.get("summary").is_some();
+    if let Some(n) = left_out["count"].as_u64().filter(|_| sizes) {
+        s.push_str(&format!(
+            "AT LEAST: {n} location(s) were not measured (macOS protects them), so the sizes below are lower bounds.\n"
+        ));
     }
     if let Some(sum) = v.get("summary") {
         s.push_str(&format!(
@@ -517,6 +593,28 @@ pub fn render_human(v: &Value) -> String {
                 ));
             }
         }
+    }
+    if let Some(places) = left_out["places"].as_array() {
+        s.push_str(&format!(
+            "\n{}: {}\n",
+            left_out["reason"].as_str().unwrap_or(""),
+            places.len()
+        ));
+        for p in places {
+            s.push_str(&format!(
+                "  {}  ({}){}\n",
+                p["path"].as_str().unwrap_or(""),
+                p["what"].as_str().unwrap_or(""),
+                p["rule"]
+                    .as_str()
+                    .map(|r| format!("  [{r}]"))
+                    .unwrap_or_default(),
+            ));
+        }
+        s.push_str(&format!(
+            "{}\n",
+            left_out["how_to_include"].as_str().unwrap_or("")
+        ));
     }
     if let Some(arr) = v
         .get("steps")
@@ -654,12 +752,15 @@ mod tests {
     fn listing_recent_projects_does_not_plan_them() {
         let d = std::env::temp_dir().join(format!("ds-ops-idle-{}", std::process::id()));
         recent_project(&d);
-        let listed = projects(&ProjectArgs {
-            root: Some(d.join("code")),
-            min_idle_days: Some(0),
-            min_mb: Some(0),
-            ..Default::default()
-        })
+        let listed = projects(
+            &platform::GenericPlatform,
+            &ProjectArgs {
+                root: Some(d.join("code")),
+                min_idle_days: Some(0),
+                min_mb: Some(0),
+                ..Default::default()
+            },
+        )
         .unwrap();
         assert_eq!(listed["artifacts"][0]["outlook"]["verdict"], "keep");
         for rule_ids in [vec![], vec!["project:rust:target".to_string()]] {

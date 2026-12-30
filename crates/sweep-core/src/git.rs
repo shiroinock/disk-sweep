@@ -1,7 +1,9 @@
 //! Whether the work in a git checkout has already landed on the default branch.
 //! Read-only and offline: it only looks at refs that were fetched earlier.
 
+use crate::guard::Guard;
 use crate::platform::find_program;
+use crate::scan::measure;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -56,13 +58,121 @@ pub struct GitInfo {
 }
 
 /// The checkout containing `dir`. `.git` is a file in linked worktrees.
-pub fn checkout_root(dir: &Path) -> Option<PathBuf> {
+pub fn checkout_root(guard: &Guard, dir: &Path) -> Option<PathBuf> {
     // Relative roots and symlinks hide the real parents.
-    dir.canonicalize()
+    guard
+        .canonicalize(dir)
         .ok()?
         .ancestors()
-        .find(|d| d.join(".git").exists())
+        .find(|d| guard.exists(&d.join(".git")))
         .map(Path::to_path_buf)
+}
+
+/// Whether git, which knows nothing of the guard, would keep out of protected locations when
+/// started in `dir`. It lists untracked folders, reads the repository wherever that is, and
+/// follows its settings. Every public function that runs git in a new place asks this first.
+fn may_run(guard: &Guard, dir: &Path) -> bool {
+    if !guard.active() {
+        return true;
+    }
+    if guard.enter(dir).is_err() {
+        return false;
+    }
+    let Some(root) = checkout_root(guard, dir) else {
+        return true;
+    };
+    if let Some(known) = guard.git.lock().unwrap().get(&root) {
+        return *known;
+    }
+    let ok = !guard.has_places_below(&root)
+        && user_config_is_open(guard)
+        && repository_is_open(guard, &root)
+        && guard.enter(&root).is_ok_and(|s| !measure(&s).protected);
+    guard.git.lock().unwrap().insert(root, ok);
+    ok
+}
+
+fn user_config_is_open(guard: &Guard) -> bool {
+    let home = guard.home();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    config_is_open(guard, &home.join(".gitconfig"), 0)
+        && config_is_open(guard, &xdg.join("git/config"), 0)
+        && ["git/ignore", "git/attributes"]
+            .iter()
+            .all(|f| guard.enter(&xdg.join(f)).is_ok())
+}
+
+/// Whether the repository of the checkout, and what it borrows from, can be read.
+fn repository_is_open(guard: &Guard, root: &Path) -> bool {
+    let dot_git = root.join(".git");
+    let points_to = |file: &Path, prefix: &str| {
+        let text = guard.read_to_string(file).ok()?;
+        let to = text.strip_prefix(prefix)?.trim_end().to_string();
+        Some(file.parent()?.join(to))
+    };
+    if guard.enter(&dot_git).is_err() {
+        return false;
+    }
+    let git_dir = points_to(&dot_git, "gitdir: ").unwrap_or(dot_git);
+    if guard.enter(&git_dir).is_err() {
+        return false;
+    }
+    let common = points_to(&git_dir.join("commondir"), "").unwrap_or_else(|| git_dir.clone());
+    let parts = [
+        "objects",
+        "refs",
+        "logs",
+        "info",
+        "packed-refs",
+        "worktrees",
+    ];
+    let own = ["HEAD", "index", "commondir"];
+    let mut stores = vec![common.join("objects")];
+    let mut seen = 0;
+    while let Some(store) = stores.pop() {
+        let list = store.join("info/alternates");
+        seen += 1;
+        if seen > 20 || guard.enter(&store).is_err() || guard.enter(&list).is_err() {
+            return false;
+        }
+        let text = guard.read_to_string(&list).unwrap_or_default();
+        stores.extend(text.lines().map(|l| store.join(l)));
+    }
+    parts.iter().all(|p| guard.enter(&common.join(p)).is_ok())
+        && own.iter().all(|p| guard.enter(&git_dir.join(p)).is_ok())
+        && config_is_open(guard, &common.join("config"), 0)
+        && config_is_open(guard, &git_dir.join("config.worktree"), 0)
+}
+
+/// Whether a config file, and the files and folders it names, are outside protected locations.
+fn config_is_open(guard: &Guard, file: &Path, depth: usize) -> bool {
+    if depth > 5 || guard.enter(file).is_err() {
+        return false;
+    }
+    let text = match guard.read(file) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => return true,
+    };
+    let dir = file.parent().unwrap_or(file);
+    text.lines().all(|line| {
+        let Some((key, value)) = line.split_once('=') else {
+            return true;
+        };
+        // A setting may follow its section on the same line.
+        let key = key.rsplit(']').next().unwrap_or(key).trim();
+        let key = key.to_ascii_lowercase();
+        if !["path", "worktree", "excludesfile", "attributesfile"].contains(&key.as_str()) {
+            return true;
+        }
+        let value = value.trim().trim_matches('"');
+        let path = match value.strip_prefix("~/") {
+            Some(rest) => guard.home().join(rest),
+            None => dir.join(value),
+        };
+        guard.enter(&path).is_ok() && (key != "path" || config_is_open(guard, &path, depth + 1))
+    })
 }
 
 /// Runs git in `dir`; `None` if it could not run or exited with an error.
@@ -173,10 +283,21 @@ fn hides_changes(root: &Path) -> Option<bool> {
     }))
 }
 
-pub fn inspect(root: &Path) -> GitInfo {
+pub fn inspect(guard: &Guard, root: &Path) -> GitInfo {
+    if !may_run(guard, root) {
+        return GitInfo {
+            state: MergeState::Unknown,
+            branch: None,
+            base: None,
+            commit: None,
+            has_remote: None,
+            uncommitted: None,
+            unpushed: None,
+        };
+    }
     let base = default_branch(root);
     let branch = points_to(root, "HEAD", "refs/heads/");
-    let own_tree = reads_own_tree(root).unwrap_or(false);
+    let own_tree = reads_own_tree(guard, root).unwrap_or(false);
     let tree = if own_tree {
         tree_state(root).unwrap_or(Tree::Unknown)
     } else {
@@ -203,7 +324,7 @@ pub fn inspect(root: &Path) -> GitInfo {
         branch,
         base,
         commit: git(root, &["rev-parse", "-q", "--verify", "HEAD"]),
-        has_remote: has_remote(root),
+        has_remote: has_remote(guard, root),
         uncommitted: match tree {
             Tree::Clean => Some(false),
             Tree::Dirty => Some(true),
@@ -213,7 +334,10 @@ pub fn inspect(root: &Path) -> GitInfo {
     }
 }
 
-pub fn has_remote(dir: &Path) -> Option<bool> {
+pub fn has_remote(guard: &Guard, dir: &Path) -> Option<bool> {
+    if !may_run(guard, dir) {
+        return None;
+    }
     git(dir, &["remote"]).map(|r| !r.is_empty())
 }
 
@@ -359,7 +483,9 @@ impl RemoteRefs {
 }
 
 /// `None` if there is no `origin` among several remotes, or git could not tell.
+/// `info` is what [`inspect`] found, which says nothing where git may not run.
 pub fn pushed(root: &Path, info: &GitInfo) -> Option<Pushed> {
+    info.has_remote?;
     let names = git(root, &["remote"])?;
     let names: Vec<&str> = names.lines().collect();
     let main_remote = match names[..] {
@@ -477,10 +603,10 @@ enum Tree {
 }
 
 /// Whether what git says is about the files in `root`, and all of them.
-fn reads_own_tree(root: &Path) -> Option<bool> {
+fn reads_own_tree(guard: &Guard, root: &Path) -> Option<bool> {
     // `core.worktree` can make git look at another directory than this one.
     let top = git(root, &["rev-parse", "--show-toplevel"])?;
-    if Path::new(&top).canonicalize().ok()? != root.canonicalize().ok()? {
+    if guard.canonicalize(Path::new(&top)).ok()? != guard.canonicalize(root).ok()? {
         return Some(false);
     }
     // `status` would run git inside submodules with their own config, and a submodule's
@@ -614,8 +740,9 @@ fn names_branch(subject: &str, branch: &str) -> bool {
 
 /// Whether `project` holds files tracked by the checkout around it. An ignored folder can
 /// hold a project of its own, about which the checkout says nothing.
-pub fn is_tracked(project: &Path) -> bool {
-    git_bytes(project, &[], &["ls-files", "--", "."]).is_some_and(|o| !o.is_empty())
+pub fn is_tracked(guard: &Guard, project: &Path) -> bool {
+    may_run(guard, project)
+        && git_bytes(project, &[], &["ls-files", "--", "."]).is_some_and(|o| !o.is_empty())
 }
 
 /// The files in a folder that git tracks, or that it neither tracks nor ignores: more than
@@ -634,8 +761,11 @@ impl GitFiles {
 }
 
 /// What the checkout around `artifact` knows about files in it. `None` if git cannot tell.
-pub fn files_in(artifact: &Path) -> Option<GitFiles> {
+pub fn files_in(guard: &Guard, artifact: &Path) -> Option<GitFiles> {
     let project = artifact.parent()?;
+    if !may_run(guard, project) {
+        return None;
+    }
     let name = artifact.file_name()?.to_str()?;
     let list = [
         "ls-files",
@@ -674,14 +804,15 @@ pub fn files_in(artifact: &Path) -> Option<GitFiles> {
 }
 
 /// True only when `project` is positively known to be part of a merged checkout.
-pub fn is_merged(project: &Path) -> bool {
-    checkout_root(project).is_some_and(|r| inspect(&r).state == MergeState::Merged)
-        && is_tracked(project)
+pub fn is_merged(guard: &Guard, project: &Path) -> bool {
+    checkout_root(guard, project).is_some_and(|r| inspect(guard, &r).state == MergeState::Merged)
+        && is_tracked(guard, project)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::guard::tests::open_guard;
 
     pub(crate) fn run(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
@@ -740,16 +871,19 @@ pub(crate) mod tests {
     #[test]
     fn tells_merged_work_from_unfinished_and_fresh_branches() {
         let d = repo("states");
-        let state = || inspect(&d).state;
+        let state = || inspect(open_guard(), &d).state;
         assert_eq!(state(), MergeState::Unmerged);
 
         merge_topic(&d);
         assert_eq!(state(), MergeState::Merged);
-        assert!(is_merged(&d));
+        assert!(is_merged(open_guard(), &d));
         // An untracked project in an ignored folder.
-        assert!(!is_merged(&d.join("target")));
-        assert_eq!(inspect(&d).branch.as_deref(), Some("topic"));
-        assert_eq!(inspect(&d).base.as_deref(), Some("origin/main"));
+        assert!(!is_merged(open_guard(), &d.join("target")));
+        assert_eq!(inspect(open_guard(), &d).branch.as_deref(), Some("topic"));
+        assert_eq!(
+            inspect(open_guard(), &d).base.as_deref(),
+            Some("origin/main")
+        );
 
         // A tag with the same name makes the short name ambiguous.
         run(&d, &["tag", "topic", "main"]);
@@ -965,7 +1099,7 @@ pub(crate) mod tests {
     fn reads_where_a_checkout_was_pushed() {
         let d = repo("pushed");
         let found = || {
-            let p = pushed(&d, &inspect(&d)).unwrap();
+            let p = pushed(&d, &inspect(open_guard(), &d)).unwrap();
             let mut v: Vec<String> = p
                 .heads
                 .iter()
@@ -975,7 +1109,7 @@ pub(crate) mod tests {
             (v, p.complete)
         };
         let all = |v: &[&str]| (v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), true);
-        assert!(pushed(&d, &inspect(&d)).is_none());
+        assert!(pushed(&d, &inspect(open_guard(), &d)).is_none());
         run(&d, &["remote", "add", "origin", "https://h.example/o/r"]);
         assert_eq!(found(), all(&["https://h.example/o/r topic"]));
 
@@ -1009,7 +1143,7 @@ pub(crate) mod tests {
         let d = repo("no-origin-head");
         merge_topic(&d);
         run(&d, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
-        assert_eq!(inspect(&d).state, MergeState::Unknown);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::Unknown);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1024,7 +1158,7 @@ pub(crate) mod tests {
         }
         run(&d, &["config", "core.worktree", other.to_str().unwrap()]);
         std::fs::write(d.join("new.rs"), "").unwrap();
-        assert_eq!(inspect(&d).state, MergeState::Unknown);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::Unknown);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1038,15 +1172,15 @@ pub(crate) mod tests {
         ] {
             run(&d, &["update-index", on, "Cargo.toml"]);
             std::fs::write(d.join("Cargo.toml"), "# local").unwrap();
-            assert_eq!(inspect(&d).state, MergeState::Unknown, "{on}");
+            assert_eq!(inspect(open_guard(), &d).state, MergeState::Unknown, "{on}");
             std::fs::write(d.join("Cargo.toml"), "").unwrap();
             run(&d, &["update-index", off, "Cargo.toml"]);
-            assert_eq!(inspect(&d).state, MergeState::Merged, "{off}");
+            assert_eq!(inspect(open_guard(), &d).state, MergeState::Merged, "{off}");
         }
         // Left out by a sparse checkout.
         run(&d, &["update-index", "--skip-worktree", "Cargo.toml"]);
         std::fs::remove_file(d.join("Cargo.toml")).unwrap();
-        assert_eq!(inspect(&d).state, MergeState::Merged);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::Merged);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1065,7 +1199,7 @@ pub(crate) mod tests {
 
         std::thread::sleep(std::time::Duration::from_millis(1100));
         touch();
-        assert_eq!(inspect(&d).state, MergeState::Unmerged);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::Unmerged);
         assert!(!mark.exists());
 
         // The setup is real: a plain status does run the filter.
@@ -1083,9 +1217,9 @@ pub(crate) mod tests {
         run(&d, &["update-ref", "refs/remotes/origin/main", "main"]);
         run(&d, &["checkout", "-q", "topic"]);
         run(&d, &["reflog", "expire", "--expire=all", "--all"]);
-        assert_eq!(inspect(&d).state, MergeState::Merged);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::Merged);
         run(&d, &["checkout", "-qb", "child"]);
-        assert_eq!(inspect(&d).state, MergeState::NoOwnCommits);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::NoOwnCommits);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1109,11 +1243,11 @@ pub(crate) mod tests {
         run(&d, &["commit", "-qm", "real work"]);
         run(&d, &["rebase", "-q", "main"]);
         merge_topic(&d);
-        assert_eq!(inspect(&d).state, MergeState::Merged);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::Merged);
 
         run(&d, &["checkout", "-qb", "empty", "topic~1"]);
         run(&d, &["rebase", "-q", "topic"]);
-        assert_eq!(inspect(&d).state, MergeState::NoOwnCommits);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::NoOwnCommits);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1163,7 +1297,7 @@ pub(crate) mod tests {
         run(&d, &["config", "gpg.program", gpg.to_str().unwrap()]);
         run(&d, &["config", "log.showSignature", "true"]);
         // Reads both the log and the reflog; the commit was not made on this branch.
-        assert_eq!(inspect(&d).state, MergeState::NoOwnCommits);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::NoOwnCommits);
         assert!(!mark.exists());
 
         // The setup is real: a plain log does run it.
@@ -1177,14 +1311,14 @@ pub(crate) mod tests {
         use std::io::Write;
         let d = repo("bytes");
         merge_topic(&d);
-        assert_eq!(inspect(&d).state, MergeState::Merged);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::Merged);
         std::fs::OpenOptions::new()
             .append(true)
             .open(d.join(".git/config"))
             .unwrap()
             .write_all(b"[filter \"a\xff\"]\n\tclean = false\n")
             .unwrap();
-        assert_eq!(inspect(&d).state, MergeState::Unknown);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::Unknown);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1199,9 +1333,9 @@ pub(crate) mod tests {
         run(&d, &["commit", "-qm", "files"]);
         std::thread::sleep(std::time::Duration::from_millis(1100));
         std::fs::write(d.join("a.bin"), "one").unwrap();
-        assert_eq!(inspect(&d).state, MergeState::FiltersNotRun);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::FiltersNotRun);
         std::fs::write(d.join("b.txt"), "two").unwrap();
-        assert_eq!(inspect(&d).state, MergeState::Dirty);
+        assert_eq!(inspect(open_guard(), &d).state, MergeState::Dirty);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1211,7 +1345,7 @@ pub(crate) mod tests {
         let link = d.with_extension("link");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(d.join("target"), &link).unwrap();
-        assert_eq!(checkout_root(&link), d.canonicalize().ok());
+        assert_eq!(checkout_root(open_guard(), &link), d.canonicalize().ok());
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
     }

@@ -1,3 +1,4 @@
+use crate::guard::{Blocked, Scope};
 use crate::index::{self, DirRec, Index, BIG_FILE_BYTES, MIN_RECORD_BYTES};
 use crate::model::{DenyReason, ScanNode, ScanReport, Unmeasured};
 use crate::platform::{Changes, Platform};
@@ -68,6 +69,7 @@ enum Strategy {
 }
 
 struct Ctx<'a> {
+    scope: &'a Scope<'a>,
     opts: &'a ScanOptions,
     dev: u64,
     old: Option<&'a Index>,
@@ -178,13 +180,15 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanReport {
+pub fn scan(scope: &Scope, opts: &ScanOptions, platform: &dyn Platform) -> ScanReport {
     let start = Instant::now();
+    let root = scope.path();
+    let guard = scope.guard();
     let journal = platform.journal();
     let token = journal.and_then(|j| j.token(root));
 
     let old = if opts.cache == CacheMode::Use {
-        index::load(root)
+        index::load(root, guard)
     } else {
         None
     };
@@ -225,6 +229,7 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
         .map(|m| m.dev())
         .unwrap_or(0);
     let ctx = Ctx {
+        scope,
         opts,
         dev,
         old: old.as_ref(),
@@ -263,12 +268,21 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
             journal_token: token,
             dirs,
         };
-        index_path = index::save(&idx).ok();
+        index_path = index::save(&idx, guard).ok();
     }
 
     let mut raw = w.denied;
     raw.sort();
-    let unmeasured = collapse(raw)
+    let (left_out, raw): (Vec<_>, Vec<_>) = collapse(raw)
+        .into_iter()
+        .partition(|(_, r)| *r == DenyReason::Protected);
+    // Here, because parts taken from the index were not looked at in this run.
+    for (p, _) in &left_out {
+        if let Some(place) = scope.blocked(p) {
+            guard.leave_out(p, place, None);
+        }
+    }
+    let unmeasured = raw
         .into_iter()
         .map(|(path, reason)| {
             let (hint, suggested_command) = platform.deny_hint(&path, reason);
@@ -310,6 +324,9 @@ fn collapse(v: Vec<(PathBuf, DenyReason)>) -> Vec<(PathBuf, DenyReason)> {
 }
 
 fn classify_err(e: &std::io::Error) -> DenyReason {
+    if e.get_ref().is_some_and(|e| e.is::<Blocked>()) {
+        return DenyReason::Protected;
+    }
     match e.raw_os_error() {
         Some(libc::EACCES) => DenyReason::Permission,
         Some(libc::EPERM) => DenyReason::Privacy,
@@ -395,6 +412,14 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
         ctx.old.and_then(|i| i.dirs.get(path))
     };
 
+    // By its name alone, before anything looks at it.
+    if ctx.scope.blocked(path).is_some() {
+        return Walked {
+            node: leaf(path, 0, 0),
+            top_files: vec![],
+            denied: vec![(path.to_path_buf(), DenyReason::Protected)],
+        };
+    }
     // Journal says nothing under here changed: reuse the whole subtree without touching disk.
     if let (Strategy::Journal(ch), Some(rec), Some(idx)) = (&ctx.strategy, old_rec, ctx.old) {
         if !touches(&ch.dirs, path)
@@ -499,7 +524,7 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
         }
     } else {
         ctx.rescanned.fetch_add(1, Ordering::Relaxed);
-        let entries = match std::fs::read_dir(path) {
+        let entries = match ctx.scope.read_dir(path) {
             Ok(rd) => rd.filter_map(|e| e.ok()),
             Err(e) => return denied(path, &e, own),
         };
@@ -596,6 +621,8 @@ pub struct Measured {
     pub bytes: u64,
     /// Set when part of it could not be read, so the rest may be incomplete.
     pub denied: Option<DenyReason>,
+    /// Locations inside that macOS protects were left out.
+    pub protected: bool,
     /// Another file system is mounted inside. It was not measured, but deleting would empty it.
     pub other_filesystem: bool,
     /// There is a git repository inside, or it is one.
@@ -612,14 +639,32 @@ pub struct Measured {
     pub dirs_modified_ns: Option<i64>,
 }
 
+impl Measured {
+    /// For what is off limits as a whole.
+    pub fn left_out() -> Self {
+        Self {
+            bytes: 0,
+            denied: Some(DenyReason::Protected),
+            protected: true,
+            other_filesystem: false,
+            repository: false,
+            links: Links::new(),
+            last_used: None,
+            last_modified: None,
+            dirs_modified_ns: None,
+        }
+    }
+}
+
 /// Totals only, no children, no index.
-pub fn measure(path: &Path) -> Measured {
-    measure_since(path, None)
+pub fn measure(scope: &Scope) -> Measured {
+    measure_since(scope, None)
 }
 
 /// Like [`measure`], after removals of our own. Files that lost a link to them, and directories
 /// that lost an entry, were not used by that: the times noted in `before` count for those.
-pub fn measure_since(path: &Path, before: Option<&Removals>) -> Measured {
+pub fn measure_since(scope: &Scope, before: Option<&Removals>) -> Measured {
+    let path = scope.path();
     let opts = ScanOptions {
         depth: 0,
         top: 0,
@@ -632,6 +677,7 @@ pub fn measure_since(path: &Path, before: Option<&Removals>) -> Measured {
         .map(|m| m.dev())
         .unwrap_or(0);
     let ctx = Ctx {
+        scope,
         opts: &opts,
         dev,
         old: None,
@@ -647,10 +693,18 @@ pub fn measure_since(path: &Path, before: Option<&Removals>) -> Measured {
     };
     let w = walk(path, 0, &ctx, true);
     let times = ctx.times.unwrap_or_default();
+    let left_out = w.denied.iter().filter(|d| d.1 == DenyReason::Protected);
+    for (p, _) in left_out.clone() {
+        if let Some(place) = scope.blocked(p) {
+            scope.guard().leave_out(p, place, None);
+        }
+    }
+    let protected = left_out.count() > 0;
     let known = |t: AtomicI64| Some(t.into_inner()).filter(|t| *t > 0);
     Measured {
         bytes: w.node.bytes,
         denied: w.denied.first().map(|(_, r)| *r),
+        protected,
         other_filesystem: ctx.other_filesystem.into_inner(),
         repository: ctx.repository.into_inner(),
         links: ctx.seen_inodes.into_inner().unwrap(),
@@ -674,6 +728,7 @@ pub fn days_since(unix: i64) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::guard::tests::{open_guard, scope};
     use crate::platform::GenericPlatform;
     use std::time::Duration;
 
@@ -721,15 +776,15 @@ pub(crate) mod tests {
     fn measure_notices_other_file_systems() {
         let d = tmp("mounts");
         std::fs::create_dir_all(d.join("a/b")).unwrap();
-        assert!(!measure(&d).other_filesystem);
+        assert!(!measure(&scope(&d)).other_filesystem);
         if let Some(_mounted) = Mounted::on(&d.join("a/b")) {
             std::fs::write(d.join("a/b/f"), "").unwrap();
-            assert!(measure(&d).other_filesystem);
+            assert!(measure(&scope(&d)).other_filesystem);
             // Being one is fine.
-            assert!(!measure(&d.join("a/b")).other_filesystem);
+            assert!(!measure(&scope(&d.join("a/b"))).other_filesystem);
         }
         if let Some(p) = with_mount_inside() {
-            assert!(measure(p).other_filesystem);
+            assert!(measure(&scope(p)).other_filesystem);
         }
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -753,10 +808,10 @@ pub(crate) mod tests {
             deadline,
             ..ScanOptions::default()
         };
-        let rep = scan(&d, &options(Some(Instant::now())), &GenericPlatform);
+        let rep = scan(&scope(&d), &options(Some(Instant::now())), &GenericPlatform);
         assert!(rep.root.incomplete);
         let later = Instant::now() + std::time::Duration::from_secs(3600);
-        let rep = scan(&d, &options(Some(later)), &GenericPlatform);
+        let rep = scan(&scope(&d), &options(Some(later)), &GenericPlatform);
         assert!(!rep.root.incomplete);
         assert!(rep.root.bytes >= 2 << 20);
         std::fs::remove_dir_all(&d).unwrap();
@@ -810,13 +865,17 @@ pub(crate) mod tests {
         std::env::set_var("DISK_SWEEP_CACHE_DIR", test_cache());
         std::fs::write(d.join("f"), vec![1u8; 2 << 20]).unwrap();
         let slow = SlowJournal(Mutex::default());
-        assert!(!scan(&d, &ScanOptions::default(), &slow).root.incomplete);
+        assert!(
+            !scan(&scope(&d), &ScanOptions::default(), &slow)
+                .root
+                .incomplete
+        );
         let deadline = Instant::now() + Duration::from_secs(4);
         let opts = ScanOptions {
             deadline: Some(deadline),
             ..ScanOptions::default()
         };
-        let rep = scan(&d, &opts, &slow);
+        let rep = scan(&scope(&d), &opts, &slow);
         assert_eq!(rep.cache.strategy, "mtime");
         assert!(!rep.root.incomplete && rep.root.bytes >= 2 << 20);
         let asked = slow.0.into_inner().unwrap();
@@ -864,8 +923,8 @@ pub(crate) mod tests {
         std::fs::write(d.join("f"), vec![1u8; 2 << 20]).unwrap();
         let journal = Journal::default();
         let all = ScanOptions::default();
-        scan(&d, &all, &journal);
-        let before = std::fs::read(index::index_path(&d)).unwrap();
+        scan(&scope(&d), &all, &journal);
+        let before = std::fs::read(index::index_path(&d, open_guard())).unwrap();
 
         // Grows in place, which the time of its directory does not show.
         std::fs::write(d.join("f"), vec![1u8; 8 << 20]).unwrap();
@@ -875,15 +934,18 @@ pub(crate) mod tests {
             deadline: Some(Instant::now() + Duration::from_secs(2)),
             ..ScanOptions::default()
         };
-        let rep = scan(&d, &rushed, &journal);
+        let rep = scan(&scope(&d), &rushed, &journal);
         assert!(!rep.root.incomplete && rep.cache.strategy == "mtime");
         assert!(rep.root.bytes < 8 << 20);
 
-        let rep_after = scan(&d, &all, &journal);
+        let rep_after = scan(&scope(&d), &all, &journal);
         assert_eq!(rep_after.cache.strategy, "journal");
         assert!(rep_after.root.bytes >= 8 << 20, "{:?}", rep_after.root);
         assert!(rep.cache.index_path.is_none());
-        assert_ne!(std::fs::read(index::index_path(&d)).unwrap(), before);
+        assert_ne!(
+            std::fs::read(index::index_path(&d, open_guard())).unwrap(),
+            before
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -897,18 +959,21 @@ pub(crate) mod tests {
             deadline: Some(Instant::now()),
             ..ScanOptions::default()
         };
-        let rep = scan(&d, &rushed, &GenericPlatform);
+        let rep = scan(&scope(&d), &rushed, &GenericPlatform);
         assert!(rep.root.incomplete && rep.cache.index_path.is_none());
-        assert!(index::load(&d).is_none());
+        assert!(index::load(&d, open_guard()).is_none());
 
         assert!(
-            !scan(&d, &ScanOptions::default(), &GenericPlatform)
+            !scan(&scope(&d), &ScanOptions::default(), &GenericPlatform)
                 .root
                 .incomplete
         );
-        let before = std::fs::read(index::index_path(&d)).unwrap();
-        assert!(scan(&d, &rushed, &GenericPlatform).root.incomplete);
-        assert_eq!(std::fs::read(index::index_path(&d)).unwrap(), before);
+        let before = std::fs::read(index::index_path(&d, open_guard())).unwrap();
+        assert!(scan(&scope(&d), &rushed, &GenericPlatform).root.incomplete);
+        assert_eq!(
+            std::fs::read(index::index_path(&d, open_guard())).unwrap(),
+            before
+        );
     }
 
     #[test]
@@ -919,14 +984,14 @@ pub(crate) mod tests {
         }
         let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
         let mut ours = Removals::default();
-        let time = |ours: &Removals| measure_since(&d, Some(ours)).dirs_modified_ns;
+        let time = |ours: &Removals| measure_since(&scope(&d), Some(ours)).dirs_modified_ns;
         let before = time(&ours);
         for f in ["a", "b"] {
             wait();
             ours.removing_from(&d, || std::fs::remove_file(d.join(f)))
                 .unwrap();
             assert_eq!(time(&ours), before);
-            assert_ne!(measure(&d).dirs_modified_ns, before);
+            assert_ne!(measure(&scope(&d)).dirs_modified_ns, before);
         }
         // Someone else, afterwards. A removal of our own does not hide that either.
         wait();
@@ -944,11 +1009,11 @@ pub(crate) mod tests {
     fn measure_finds_the_newest_file_times() {
         let d = tmp("times");
         std::fs::create_dir_all(d.join("a/b")).unwrap();
-        assert_eq!(measure(&d).last_used, None);
+        assert_eq!(measure(&scope(&d)).last_used, None);
         let f = std::fs::File::create(d.join("a/b/f")).unwrap();
         let old = SystemTime::now() - std::time::Duration::from_secs(90 * 86400 + 60);
         f.set_modified(old).unwrap();
-        let m = measure(&d);
+        let m = measure(&scope(&d));
         assert_eq!(m.last_modified.map(days_since), Some(90));
         // Creating the file is a use, whatever its modification time says.
         assert_eq!(m.last_used.map(days_since), Some(0));
@@ -966,17 +1031,17 @@ pub(crate) mod tests {
         std::fs::write(data.join("a/f2"), vec![1u8; 1 << 20]).unwrap();
 
         let opts = ScanOptions::default();
-        let first = scan(&data, &opts, &GenericPlatform);
+        let first = scan(&scope(&data), &opts, &GenericPlatform);
         assert_eq!(first.cache.strategy, "fresh");
-        let second = scan(&data, &opts, &GenericPlatform);
+        let second = scan(&scope(&data), &opts, &GenericPlatform);
         assert_eq!(second.cache.strategy, "mtime");
         assert_eq!(first.root.bytes, second.root.bytes);
         assert!(second.cache.reused_dirs > 0);
 
         std::fs::write(data.join("a/b/f3"), vec![1u8; 3 << 20]).unwrap();
-        let third = scan(&data, &opts, &GenericPlatform);
+        let third = scan(&scope(&data), &opts, &GenericPlatform);
         let fresh = scan(
-            &data,
+            &scope(&data),
             &ScanOptions {
                 cache: CacheMode::Off,
                 ..ScanOptions::default()
@@ -990,8 +1055,12 @@ pub(crate) mod tests {
             deadline: Some(Instant::now()),
             ..ScanOptions::default()
         };
-        assert!(scan(&data, &rushed, &GenericPlatform).root.incomplete);
-        let fourth = scan(&data, &opts, &GenericPlatform);
+        assert!(
+            scan(&scope(&data), &rushed, &GenericPlatform)
+                .root
+                .incomplete
+        );
+        let fourth = scan(&scope(&data), &opts, &GenericPlatform);
         assert!(!fourth.root.incomplete);
         assert_eq!(fourth.root.bytes, fresh.root.bytes);
         std::fs::remove_dir_all(&d).unwrap();

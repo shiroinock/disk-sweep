@@ -10,10 +10,11 @@ Most cleaners are built for a person clicking through a UI. `disk-sweep` is buil
 - **Sign-in aware.** Every candidate carries a `login_risk`. Browser profiles, Playwright / DevTools MCP profiles and keychains are explicitly protected, even when they live under `Caches`.
 - **Knows what is still useful.** Every candidate gets an `outlook`: `keep`, `delete` or `ask`, with the reason and what happens after deleting it, in one line each.
 - **Running-app aware.** Caches of open apps are reported as `blocked_running` instead of being deleted under the app's feet (macOS uses NSWorkspace bundle IDs).
-- **Honest about what it cannot see.** `overview` compares the volume's used space with what it measured and lists every unreadable location with the reason (Unix permissions vs. macOS privacy/TCC) and a command the *human* can run. Agents are told never to ask for passwords.
+- **Does not set off macOS permission dialogs.** Folders that macOS protects are neither opened nor listed unless you ask for it. [They are reported as not measured.](#protected-locations-on-macos)
+- **Honest about what it cannot see.** `overview` compares the volume's used space with what it measured and lists every unreadable location with the reason (Unix permissions vs. macOS privacy/TCC) and what the *human* can do. Agents are told never to ask for passwords.
 - **Plan, then apply.** Agents write a plan file; applying re-evaluates every item against live rules and skips anything that changed. The MCP server cannot delete unless started with `--allow-apply`.
 - **Fast repeat scans.** A persistent index stores per-directory totals. On macOS, FSEvents history tells the next scan exactly which directories changed, so a full-disk rescan drops from about a minute to a few seconds. Elsewhere, unchanged directory mtimes skip per-file stats.
-- **Multi-user.** Under `sudo`, `--all-users` evaluates every account's home.
+- **Multi-user.** Under `sudo`, `--all-users` evaluates every account's home (on macOS together with `--include-protected`).
 
 ## Install
 
@@ -109,6 +110,28 @@ Being rebuildable is not reason enough to delete something you will need tomorro
 `--ask-host` (`--project-ask-host` for `plan`) asks whether the repository is archived and whether the branch's pull request is open, merged or closed. It is off by default because it uses the network and your [`gh`](https://cli.github.com) sign-in. Only github.com is asked. A remote can name any host, and `gh` may send some of them your stored token, so nothing is sent to other hosts, including GitHub Enterprise: they are `unknown`. `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` are not passed to `gh`.
 
 It looks for pull requests under the branch's own name, the name it follows, and any remote branch at the same commit, in the repositories they were pushed to. An open one means `keep`, also for branches such as `develop`. A pull request counts as over only if the checkout is at its last commit, which also recognises squash merges. Without a certain answer (no `gh`, no sign-in or access, a remote outside github.com, a fork whose pull requests may be elsewhere, a commit that is on the remote under too many names) it says `unknown`, and age alone no longer leads to `delete`. `apply` does not ask again: the answer counts as long as the same commit and branch are checked out.
+
+### Protected locations on macOS
+
+macOS asks "... would like to access ..." when a program opens certain folders. The permission goes to the *app* that runs disk-sweep, such as your terminal, and so to everything else started from it, AI agents included. So disk-sweep stops at the name of these locations, in every command and over MCP:
+
+| | |
+|---|---|
+| your folders | `~/Desktop`, `~/Documents`, `~/Downloads`, iCloud Drive (`~/Library/Mobile Documents`), `~/Library/CloudStorage`, `~/.Trash` |
+| media | photo, music and TV libraries (`*.photoslibrary`, `*.musiclibrary`, `*.tvlibrary`, ...), `~/Music`, `~/Movies` |
+| data of other apps | `~/Library/Containers`, `~/Library/Group Containers`, browsers and some other apps in `~/Library/Application Support` |
+| personal data | contacts, call history, calendars, reminders, mail, messages, Safari, Home, health and watch data, iPhone backups, TCC, ... |
+| disks | everything under `/Volumes`, network disks, Time Machine backups |
+| other users | their homes |
+
+The full list, with the reasons, is in [`guard.rs`](crates/sweep-core/src/guard.rs). Other spellings, links, and the same folders under `/System/Volumes/Data` count too.
+
+- What was left out is in `not_measured` (`count` and `places`), and `--human` prints it. Totals are then lower bounds (`summary.at_least`).
+- `scan ~/Documents`, or any other command given such a location, refuses and says why.
+- Rules for such locations, such as Docker Desktop's disk image, are listed there as well instead of among the candidates. Whether there is anything is not known. `apply` skips them, also if the plan was made with them, and never deletes a folder that contains one.
+- git is not asked about a checkout if it could open such a location, for instance because the repository of a worktree is in `~/Documents`. Its state is then `unknown`.
+
+If you do want them measured, add `--include-protected` (MCP: `include_protected`, which agents are told to set only when you explicitly ask). Expect dialogs, and remember who gets the permission. macOS 27 refuses some of these without asking. Other systems have no such locations, and nothing changes there.
 
 ### As an MCP server
 

@@ -15,9 +15,16 @@ const INSTRUCTIONS: &str = "disk-sweep finds reclaimable disk space. Workflow: \
 Each has an `outlook`: `verdict` (`keep`, `delete`, or `ask` when only the human can tell), `why`, and `if_deleted`; pass these on; \
 3) `make_plan` with the items the human approved; \
 4) show the plan to the human. Deletion is permanent. Never ask for passwords: when a path needs admin rights, give the human the suggested command to run themselves. \
-Items with login_risk other than `none`, or `regenerable: false` (VM images, simulator data), need an explicit human decision.";
+Items with login_risk other than `none`, or `regenerable: false` (VM images, simulator data), need an explicit human decision. \
+On macOS, locations that it protects (Desktop, Documents, photos, data of other apps, ...) are left alone and listed in `not_measured`; totals are then lower bounds. Report that; do not work around it, and set `include_protected` only when the human explicitly asked for it.";
 
 const ASK_HOST: &str = "Ask github.com, through the gh command, whether each repository is archived and whether the branch's pull request is open, merged or closed. Uses the network and the human's gh sign-in: set it only when the human asked for it. Other hosts are never asked. Without an answer the result is `unknown`.";
+
+const INCLUDE_PROTECTED: &str = "macOS only. Also open locations that macOS protects. Use this only when the human explicitly asked for it, never on your own: macOS may show permission dialogs, and what is allowed is allowed for the app that runs disk-sweep, and so for everything else started from it, you included. Default false: they are listed in `not_measured`.";
+
+fn include_protected() -> Value {
+    json!({"type": "boolean", "description": INCLUDE_PROTECTED})
+}
 
 fn schema(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
@@ -29,11 +36,13 @@ fn tools(allow_apply: bool) -> Value {
         "top": {"type": "integer", "description": "Children kept per level (default 15)."},
         "cache": {"type": "string", "enum": ["use", "refresh", "off"], "description": "Reuse the scan index (default), rebuild it, or skip it."},
         "max_age_hours": {"type": "integer", "description": "Ignore an index older than this (default 168)."},
-        "max_seconds": {"type": "integer", "description": "Stop after about this long and return what is known; totals marked `incomplete` are lower bounds. Default: no limit."}
+        "max_seconds": {"type": "integer", "description": "Stop after about this long and return what is known; totals marked `incomplete` are lower bounds. Default: no limit."},
+        "include_protected": include_protected()
     });
     let target_props = json!({
         "all_users": {"type": "boolean", "description": "Evaluate every user's home. Other homes are only readable when running as root."},
-        "homes": {"type": "array", "items": {"type": "string"}, "description": "Explicit home directories to evaluate."}
+        "homes": {"type": "array", "items": {"type": "string"}, "description": "Explicit home directories to evaluate."},
+        "include_protected": include_protected()
     });
     let mut scan_with_path = scan_props.clone();
     scan_with_path["path"] = json!({"type": "string", "description": "Directory to scan."});
@@ -86,23 +95,28 @@ fn tools(allow_apply: bool) -> Value {
             "max_depth": {"type": "integer"}, "min_idle_days": {"type": "integer"},
             "merged_only": {"type": "boolean", "description": "Only clean checkouts whose branch was merged into origin's default branch. The rest is listed in `excluded` with the reason in git.state."},
             "ask_host": {"type": "boolean", "description": ASK_HOST},
-            "min_mb": {"type": "integer"}
+            "min_mb": {"type": "integer"},
+            "include_protected": include_protected()
         }), &[]), "annotations": {"readOnlyHint": true}}),
         json!({"name": "make_plan", "description": "Freeze a deletion plan to a file. Deletes nothing. Without rule_ids or paths it takes only what the outlook advises to delete; `excluded` lists the rest with the reason. Returns the list and the exact command for the human to apply it.", "inputSchema": schema(plan_props, &[])}),
-        json!({"name": "doctor", "description": "Check the installation: version, binary path, Full Disk Access, scan index, and which agents have the skill and MCP server set up.", "inputSchema": schema(json!({}), &[]), "annotations": {"readOnlyHint": true}}),
+        json!({"name": "doctor", "description": "Check the installation: version, binary path, Full Disk Access, scan index, and which agents have the skill and MCP server set up.", "inputSchema": schema(json!({"include_protected": include_protected()}), &[]), "annotations": {"readOnlyHint": true}}),
         json!({"name": "rules", "description": "List the rule packs that classify locations.", "inputSchema": schema(json!({}), &[]), "annotations": {"readOnlyHint": true}}),
     ];
     list.push(json!({"name": "apply_plan", "description": if allow_apply {
         "Apply a plan file. Works out every item's outlook again and skips what is no longer to be deleted, with the reason. dry_run defaults to true; pass dry_run=false only after the human approved this exact plan."
     } else {
         "Disabled on this server: returns the command for the human to run. Start the server with --allow-apply to enable."
-    }, "inputSchema": schema(json!({"plan_file": {"type": "string"}, "dry_run": {"type": "boolean"}}), &["plan_file"]), "annotations": {"destructiveHint": true}}));
+    }, "inputSchema": schema(json!({"plan_file": {"type": "string"}, "dry_run": {"type": "boolean"}, "include_protected": include_protected()}), &["plan_file"]), "annotations": {"destructiveHint": true}}));
     Value::Array(list)
 }
 
 fn call(name: &str, args: Value, allow_apply: bool) -> Result<Value> {
     let p = ops::platform();
     let p = p.as_ref();
+    let include_protected = args
+        .get("include_protected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     match name {
         "overview" => ops::overview(p, &serde_json::from_value(args)?),
         "scan" => ops::scan(p, &serde_json::from_value(args)?),
@@ -114,10 +128,10 @@ fn call(name: &str, args: Value, allow_apply: bool) -> Result<Value> {
             }
             ops::candidates(p, &serde_json::from_value(a)?, min)
         }
-        "projects" => ops::projects(&serde_json::from_value(args)?),
+        "projects" => ops::projects(p, &serde_json::from_value(args)?),
         "make_plan" => ops::make_plan(p, &serde_json::from_value(args)?),
-        "rules" => ops::list_rules(&Default::default()),
-        "doctor" => crate::setup::doctor(),
+        "rules" => ops::list_rules(p, &Default::default()),
+        "doctor" => crate::setup::doctor(p, include_protected),
         "apply_plan" => {
             let file = PathBuf::from(
                 args.get("plan_file")
@@ -128,14 +142,22 @@ fn call(name: &str, args: Value, allow_apply: bool) -> Result<Value> {
                 return Ok(json!({
                     "applied": false,
                     "reason": "apply is disabled for agents on this server",
-                    "command_for_human": format!("disk-sweep apply --plan {} --yes", sweep_core::platform::shell_quote(&file)),
+                    "command_for_human": format!(
+                        "disk-sweep apply --plan {} --yes{}",
+                        sweep_core::platform::shell_quote(&file),
+                        if include_protected { " --include-protected" } else { "" }
+                    ),
                 }));
             }
             let dry = args
                 .get("dry_run")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            ops::apply(p, &file, dry, &Default::default())
+            let target = ops::TargetArgs {
+                include_protected,
+                ..Default::default()
+            };
+            ops::apply(p, &file, dry, &target)
         }
         _ => anyhow::bail!("unknown tool {name}"),
     }

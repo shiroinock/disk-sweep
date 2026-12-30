@@ -137,7 +137,7 @@ impl Platform for MacPlatform {
     fn deny_hint(&self, path: &Path, reason: DenyReason) -> (String, Option<String>) {
         match reason {
             DenyReason::Privacy => (
-                "Protected by macOS privacy controls (TCC); sudo alone does not help. Grant Full Disk Access to the app that runs disk-sweep (System Settings > Privacy & Security > Full Disk Access), restart it, and rescan.".into(),
+                "Protected by macOS privacy controls (TCC); sudo alone does not help. Only Full Disk Access (System Settings > Privacy & Security) would open it, and that is given to the whole app that runs disk-sweep, such as the terminal, and so to everything else started from it, AI agents included. Leave that decision to the human; usually the numbers are useful without it.".into(),
                 Some("open 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles'".into()),
             ),
             DenyReason::Permission => (
@@ -148,6 +148,7 @@ impl Platform for MacPlatform {
                 )),
             ),
             DenyReason::Other => ("Read failed.".into(), None),
+            DenyReason::Protected => (sweep_core::guard::HOW_TO_INCLUDE.into(), None),
         }
     }
 }

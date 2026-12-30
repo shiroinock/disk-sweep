@@ -1,3 +1,4 @@
+use crate::guard::Os;
 use crate::model::{DenyReason, Snapshot, VolumeInfo};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -55,6 +56,16 @@ pub trait ChangeJournal: Send + Sync {
 pub trait Platform: Send + Sync {
     fn name(&self) -> &'static str;
 
+    /// Whose rules on protected locations apply. Tests set it to try those of macOS elsewhere.
+    fn os(&self) -> Os {
+        Os::current()
+    }
+
+    /// The home of the user who runs this.
+    fn home(&self) -> PathBuf {
+        current_home()
+    }
+
     /// Roots of the volume(s) holding user data (on macOS: /System/Volumes/Data).
     fn data_roots(&self) -> Vec<PathBuf> {
         vec![PathBuf::from("/")]
@@ -96,6 +107,7 @@ pub trait Platform: Send + Sync {
             ),
             DenyReason::Privacy => ("Blocked by OS privacy protection.".into(), None),
             DenyReason::Other => ("Read failed.".into(), None),
+            DenyReason::Protected => (crate::guard::HOW_TO_INCLUDE.into(), None),
         }
     }
 }
@@ -185,6 +197,8 @@ pub fn ps_processes() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Subdirectories by name. Only for system folders with a fixed path, such as `/proc`.
+#[allow(clippy::disallowed_methods)]
 pub fn list_dirs(p: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(p)
         .map(|rd| {

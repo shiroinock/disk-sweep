@@ -54,6 +54,8 @@ pub const OTHER_FILESYSTEM: &str =
 pub const REPOSITORY: &str =
     "there is a git repository inside, which may hold work that exists nowhere else";
 pub const GIT_FILES: &str = "files inside are tracked by git, or neither tracked nor ignored";
+pub const PROTECTED: &str =
+    "macOS protects something inside, which was not measured but would be deleted";
 pub const UNREADABLE: &str = "part of it could not be read, so nothing tells when it was last used";
 
 type Decision = (Verdict, String);
