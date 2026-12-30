@@ -18,6 +18,7 @@ paths = [
   "~/Library/Caches/*-updater",
 ]
 kind = "cache"
+reuse = "unlikely"
 login_risk = "none"
 regenerable = true
 action = "delete-contents"

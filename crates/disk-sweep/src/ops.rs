@@ -4,14 +4,17 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use sweep_core::host::Gh;
 use sweep_core::model::{CandidateStatus, LoginRisk};
+use sweep_core::outlook::{Verdict, STALE_DAYS};
 use sweep_core::plan::{self, Plan, Selection};
 use sweep_core::platform::{self, Platform};
 use sweep_core::rules::{self, Evaluation};
 use sweep_core::scan::{CacheMode, ScanOptions};
-use sweep_core::{overview, projects};
+use sweep_core::{outlook, overview, projects};
 
 pub fn platform() -> Box<dyn Platform> {
     #[cfg(all(target_os = "macos", feature = "macos"))]
@@ -135,6 +138,19 @@ pub fn evaluate(p: &dyn Platform, t: &TargetArgs) -> Result<(Evaluation, Vec<Pat
     Ok((rules::evaluate(&rules, &homes, p, &running), homes))
 }
 
+/// Sizes per verdict, so that the listing starts with what it advises.
+fn by_outlook<'a>(list: impl Iterator<Item = &'a sweep_core::Candidate>) -> Value {
+    let (mut delete, mut keep, mut ask) = (0, 0, 0);
+    for c in list {
+        match c.outlook.as_ref().map(|o| o.verdict) {
+            Some(Verdict::Delete) => delete += c.bytes,
+            Some(Verdict::Keep) => keep += c.bytes,
+            Some(Verdict::Ask) | None => ask += c.bytes,
+        }
+    }
+    json!({ "delete": human(delete), "keep": human(keep), "ask": human(ask) })
+}
+
 pub fn candidates(p: &dyn Platform, t: &TargetArgs, min_bytes: u64) -> Result<Value> {
     let (eval, homes) = evaluate(p, t)?;
     let list: Vec<_> = eval
@@ -156,6 +172,7 @@ pub fn candidates(p: &dyn Platform, t: &TargetArgs, min_bytes: u64) -> Result<Va
             "safe_ready": human(ready),
             "blocked_by_running_apps": human(blocked),
             "needs_decision_not_regenerable": human(non_regen),
+            "by_outlook": by_outlook(list.iter().copied()),
         },
         "candidates": list.iter().map(|c| {
             let mut v = serde_json::to_value(c).unwrap();
@@ -172,33 +189,53 @@ pub struct ProjectArgs {
     pub max_depth: Option<usize>,
     pub min_idle_days: Option<u64>,
     pub merged_only: bool,
+    /// Query the hosts of the repositories with `gh`. Only when the human asked for it.
+    pub ask_host: bool,
     pub min_mb: Option<u64>,
 }
 
-fn excluded_json(a: &projects::ProjectArtifact) -> Value {
+/// For what `merged_only` left out.
+fn not_merged_json(a: &projects::ProjectArtifact) -> Value {
     json!({
         "path": a.candidate.path,
         "size": human(a.candidate.bytes),
         "git": a.git,
+        "why": "not known to be merged",
+    })
+}
+
+/// For what the plan left out because of its outlook.
+fn left_out_json(c: &sweep_core::Candidate) -> Value {
+    json!({
+        "path": c.path,
+        "size": human(c.bytes),
+        "rule": c.rule_id,
+        "why": c.outlook.as_ref().map(|o| &o.why),
     })
 }
 
 pub fn projects(a: &ProjectArgs) -> Result<Value> {
     let root = a.root.clone().unwrap_or_else(platform::current_home);
     let min = a.min_mb.unwrap_or(10) << 20;
-    let found: Vec<_> = projects::find(
-        &root,
-        a.max_depth.unwrap_or(6),
-        a.min_idle_days.unwrap_or(0),
-    )
-    .into_iter()
-    .filter(|p| p.candidate.bytes >= min)
-    .collect();
+    let max_depth = a.max_depth.unwrap_or(6);
+    let mut found: Vec<_> = projects::find(&root, max_depth, a.min_idle_days.unwrap_or(0))
+        .into_iter()
+        .filter(|p| p.candidate.bytes >= min)
+        .collect();
+    let stale_days = a.min_idle_days.filter(|d| *d > 0).unwrap_or(STALE_DAYS);
+    let gh = a.ask_host.then(Gh::find);
+    projects::judge(&mut found, stale_days, gh.as_ref());
     let (found, excluded) = if a.merged_only {
         projects::split_merged(found)
     } else {
         (found, Vec::new())
     };
+    let mut folders = if a.merged_only {
+        Vec::new()
+    } else {
+        projects::local_folders(&root, max_depth, stale_days, &platform::current_home())
+    };
+    folders.retain(|f| f.bytes >= min);
     // `make_plan` refuses anything that is in use, so do not promise it.
     let (ready, blocked): (Vec<_>, Vec<_>) = found
         .iter()
@@ -211,6 +248,7 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
             "total": human(sum(&ready)),
             "count": ready.len(),
             "blocked_by_running_apps": human(sum(&blocked)),
+            "by_outlook": by_outlook(found.iter().map(|p| &p.candidate)),
         },
         "artifacts": found.iter().map(|a| {
             let mut v = serde_json::to_value(a).unwrap();
@@ -218,7 +256,13 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
             v
         }).collect::<Vec<_>>(),
         // Why `merged_only` left something out.
-        "excluded": excluded.iter().map(excluded_json).collect::<Vec<_>>(),
+        "excluded": excluded.iter().map(not_merged_json).collect::<Vec<_>>(),
+        // The human's own data: to look at, never part of a plan.
+        "local_folders": folders.iter().map(|f| {
+            let mut v = serde_json::to_value(f).unwrap();
+            v["size"] = json!(human(f.bytes));
+            v
+        }).collect::<Vec<_>>(),
     }))
 }
 
@@ -231,9 +275,12 @@ pub struct PlanArgs {
     pub selection: Selection,
     /// Also consider build artifacts under these project roots.
     pub project_roots: Vec<PathBuf>,
-    /// Default 30, or 0 with `project_merged_only`: merged work need not age first.
+    /// Default 30, or 0 with `project_merged_only` or `project_ask_host`: finished work need
+    /// not age first.
     pub project_min_idle_days: Option<u64>,
     pub project_merged_only: bool,
+    /// Query the hosts of the repositories with `gh`. Only when the human asked for it.
+    pub project_ask_host: bool,
     pub out: Option<PathBuf>,
 }
 
@@ -246,27 +293,54 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
     if a.project_merged_only && a.project_roots.is_empty() {
         bail!("project_merged_only needs project_roots (--projects <root>)");
     }
+    if a.project_ask_host && a.project_roots.is_empty() {
+        bail!("project_ask_host needs project_roots (--projects <root>)");
+    }
+    let stale_days = a.project_min_idle_days.unwrap_or(STALE_DAYS);
     let min_idle_days =
         a.project_min_idle_days
-            .unwrap_or(if a.project_merged_only { 0 } else { 30 });
+            .unwrap_or(if a.project_merged_only || a.project_ask_host {
+                0
+            } else {
+                stale_days
+            });
+    let gh = a.project_ask_host.then(Gh::find);
     let mut excluded = Vec::new();
+    let mut finished_commits = HashMap::new();
     for root in &a.project_roots {
-        let mut found = projects::find(root, 6, min_idle_days);
+        // Do not ask about what cannot be in the plan anyway.
+        let mut found: Vec<_> = projects::find(root, 6, min_idle_days)
+            .into_iter()
+            .filter(|x| plan::eligible(&x.candidate, &a.selection))
+            .collect();
+        projects::judge(&mut found, stale_days, gh.as_ref());
         if a.project_merged_only {
             let (merged, rest) = projects::split_merged(found);
             found = merged;
-            // Only what would be in the plan if its checkout were merged.
-            excluded.extend(
-                rest.into_iter()
-                    .filter(|x| plan::selected(&x.candidate, &a.selection)),
-            );
+            excluded.extend(rest.iter().map(not_merged_json));
+        }
+        for x in &found {
+            if let Some(commit) = x
+                .git
+                .as_ref()
+                .and_then(|g| outlook::finished_commit(g, x.host.as_ref()))
+            {
+                finished_commits.insert(x.candidate.path.clone(), commit.to_string());
+            }
         }
         eval.candidates
             .extend(found.into_iter().map(|x| x.candidate));
     }
+    excluded.extend(
+        eval.candidates
+            .iter()
+            .filter(|c| plan::eligible(c, &a.selection) && !plan::selected(c, &a.selection))
+            .map(left_out_json),
+    );
     let mut plan = plan::make_plan(&eval, &a.selection, &homes);
     for i in &mut plan.items {
         i.require_merged = a.project_merged_only && i.rule_id.starts_with("project:");
+        i.finished_commit = finished_commits.remove(&i.path);
     }
     let out = a.out.clone().unwrap_or_else(default_plan_path);
     std::fs::write(&out, serde_json::to_vec_pretty(&plan)?)?;
@@ -284,8 +358,8 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
         "total": human(plan.total_bytes),
         "total_bytes": plan.total_bytes,
         "paths": plan.items.iter().map(|i| json!({"path": i.path, "size": human(i.bytes), "rule": i.rule_id})).collect::<Vec<_>>(),
-        // Why `project_merged_only` left something out.
-        "excluded": excluded.iter().map(excluded_json).collect::<Vec<_>>(),
+        // What the selection covers but the plan leaves out, and why.
+        "excluded": excluded,
         "apply_command": cmd,
         "next_step": "Show this list to the human. Applying deletes permanently; only run apply after they approve, or let them run apply_command themselves.",
     }))
@@ -341,6 +415,20 @@ pub fn list_rules(t: &TargetArgs) -> Result<Value> {
     Ok(serde_json::to_value(rules::load_rules(&t.rules_dirs())?)?)
 }
 
+fn outlook_line(c: &Value) -> String {
+    let Some(o) = c.get("outlook") else {
+        return String::new();
+    };
+    let field = |k: &str| o[k].as_str().unwrap_or("");
+    format!(
+        "{:>9}  {}: {}. {}\n",
+        "",
+        field("verdict"),
+        field("why"),
+        field("if_deleted")
+    )
+}
+
 /// Compact text for humans; JSON stays the primary format.
 pub fn render_human(v: &Value) -> String {
     let mut s = String::new();
@@ -366,6 +454,7 @@ pub fn render_human(v: &Value) -> String {
                     c.get("path").and_then(|x| x.as_str()).unwrap_or(""),
                     c.get("rule_id").and_then(|x| x.as_str()).unwrap_or(""),
                 ));
+                s.push_str(&outlook_line(c));
             }
         }
     }
@@ -383,14 +472,31 @@ pub fn render_human(v: &Value) -> String {
     }
     if let Some(arr) = v.get("excluded").and_then(|a| a.as_array()) {
         if !arr.is_empty() {
-            s.push_str("\nkept (not known to be merged):\n");
+            s.push_str("\nleft out:\n");
         }
         for c in arr {
             s.push_str(&format!(
-                "{:>9}  {:<16} {}\n",
+                "{:>9}  {}  ({}{})\n",
                 c["size"].as_str().unwrap_or(""),
-                c["git"]["state"].as_str().unwrap_or("not_git"),
-                c["path"].as_str().unwrap_or("")
+                c["path"].as_str().unwrap_or(""),
+                c["why"].as_str().unwrap_or(""),
+                c["git"]["state"]
+                    .as_str()
+                    .map(|g| format!(": {g}"))
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+    if let Some(arr) = v.get("local_folders").and_then(|a| a.as_array()) {
+        if !arr.is_empty() {
+            s.push_str("\nold folders without a remote (yours to decide, never planned):\n");
+        }
+        for c in arr {
+            s.push_str(&format!(
+                "{:>9}  {}\n{}",
+                c["size"].as_str().unwrap_or(""),
+                c["path"].as_str().unwrap_or(""),
+                outlook_line(c),
             ));
         }
     }

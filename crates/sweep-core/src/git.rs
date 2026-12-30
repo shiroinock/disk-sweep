@@ -41,6 +41,18 @@ pub struct GitInfo {
     pub branch: Option<String>,
     /// The ref HEAD was compared with, e.g. `origin/main`.
     pub base: Option<String>,
+    /// What HEAD points at.
+    #[serde(default)]
+    pub commit: Option<String>,
+    /// Here and below, `None` means that git could not tell.
+    #[serde(default)]
+    pub has_remote: Option<bool>,
+    /// Uncommitted or untracked files.
+    #[serde(default)]
+    pub uncommitted: Option<bool>,
+    /// HEAD has commits that no remote-tracking branch contains.
+    #[serde(default)]
+    pub unpushed: Option<bool>,
 }
 
 /// The checkout containing `dir`. `.git` is a file in linked worktrees.
@@ -164,21 +176,59 @@ fn hides_changes(root: &Path) -> Option<bool> {
 pub fn inspect(root: &Path) -> GitInfo {
     let base = default_branch(root);
     let branch = points_to(root, "HEAD", "refs/heads/");
+    let own_tree = reads_own_tree(root).unwrap_or(false);
+    let tree = if own_tree {
+        tree_state(root).unwrap_or(Tree::Unknown)
+    } else {
+        Tree::Unknown
+    };
     let state = match (&base, &branch) {
         (None, _) => MergeState::Unknown,
         (_, None) => MergeState::Detached,
-        (Some(base), Some(branch)) => {
-            merge_state(root, base, branch).unwrap_or(MergeState::Unknown)
-        }
+        _ if !own_tree => MergeState::Unknown,
+        (Some(base), Some(branch)) if is_long_lived(branch, base) => MergeState::LongLived,
+        (Some(base), Some(branch)) => match tree {
+            Tree::Clean => merge_state(root, base, branch).unwrap_or(MergeState::Unknown),
+            Tree::Dirty => MergeState::Dirty,
+            Tree::FiltersNotRun => MergeState::FiltersNotRun,
+            Tree::Unknown => MergeState::Unknown,
+        },
     };
+    let unpushed = git(
+        root,
+        &["rev-list", "--count", "HEAD", "--not", "--remotes", "--"],
+    );
     GitInfo {
         state,
         branch,
         base,
+        commit: git(root, &["rev-parse", "-q", "--verify", "HEAD"]),
+        has_remote: has_remote(root),
+        uncommitted: match tree {
+            Tree::Clean => Some(false),
+            Tree::Dirty => Some(true),
+            Tree::FiltersNotRun | Tree::Unknown => None,
+        },
+        unpushed: unpushed.map(|n| n != "0"),
     }
 }
 
-fn is_long_lived(branch: &str, base: &str) -> bool {
+pub fn has_remote(dir: &Path) -> Option<bool> {
+    git(dir, &["remote"]).map(|r| !r.is_empty())
+}
+
+/// URL of `origin`, or of the only remote. May contain credentials: do not print it.
+pub fn remote_url(root: &Path) -> Option<String> {
+    let remotes = git(root, &["remote"])?;
+    let names: Vec<&str> = remotes.lines().collect();
+    let name = match names[..] {
+        [only] => only,
+        _ => names.into_iter().find(|n| *n == "origin")?,
+    };
+    git(root, &["remote", "get-url", "--", name])
+}
+
+pub(crate) fn is_long_lived(branch: &str, base: &str) -> bool {
     const NAMES: &[&str] = &[
         "main",
         "master",
@@ -197,21 +247,28 @@ fn is_long_lived(branch: &str, base: &str) -> bool {
         || branch.starts_with("release-")
 }
 
-fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
+#[derive(Clone, Copy)]
+enum Tree {
+    Clean,
+    Dirty,
+    FiltersNotRun,
+    Unknown,
+}
+
+/// Whether what git says is about the files in `root`, and all of them.
+fn reads_own_tree(root: &Path) -> Option<bool> {
     // `core.worktree` can make git look at another directory than this one.
     let top = git(root, &["rev-parse", "--show-toplevel"])?;
     if Path::new(&top).canonicalize().ok()? != root.canonicalize().ok()? {
-        return Some(MergeState::Unknown);
+        return Some(false);
     }
     // `status` would run git inside submodules with their own config, and a submodule's
     // state says nothing about the project that contains it.
     let superproject = git(root, &["rev-parse", "--show-superproject-working-tree"])?;
-    if root.join(".gitmodules").exists() || !superproject.is_empty() {
-        return Some(MergeState::Unknown);
-    }
-    if is_long_lived(branch, base) {
-        return Some(MergeState::LongLived);
-    }
+    Some(!root.join(".gitmodules").exists() && superproject.is_empty())
+}
+
+fn tree_state(root: &Path) -> Option<Tree> {
     // Set the mode here: `status.showUntrackedFiles=no` would hide unfinished work.
     let status = [
         "status",
@@ -223,14 +280,20 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
     let changes = git_with(root, &without_filters(root)?, &status)?;
     if !changes.is_empty() {
         return Some(if only_filtered_files(root, &changes) {
-            MergeState::FiltersNotRun
+            Tree::FiltersNotRun
         } else {
-            MergeState::Dirty
+            Tree::Dirty
         });
     }
-    if hides_changes(root)? {
-        return Some(MergeState::Unknown);
-    }
+    Some(if hides_changes(root)? {
+        Tree::Unknown
+    } else {
+        Tree::Clean
+    })
+}
+
+/// For a clean checkout.
+fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
     let base = format!("refs/remotes/{base}");
     let ahead = git(root, &["rev-list", "--count", &format!("{base}..HEAD")])?;
     if ahead != "0" {

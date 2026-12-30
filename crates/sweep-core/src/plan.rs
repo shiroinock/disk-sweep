@@ -1,4 +1,5 @@
 use crate::model::{Action, Candidate, CandidateStatus, LoginRisk};
+use crate::outlook::Verdict;
 use crate::rules::Evaluation;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -30,11 +31,18 @@ pub struct PlanItem {
     /// Chosen because its checkout was merged; `apply` checks that this still holds.
     #[serde(default)]
     pub require_merged: bool,
+    /// Not picked by its exact path: `apply` skips it if its checkout has unfinished work.
+    #[serde(default)]
+    pub require_no_unfinished: bool,
+    /// HEAD of a pull request that is over, so having it only here is not unfinished work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_commit: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Selection {
-    /// Rule IDs to include. Empty with no paths means "every ready candidate".
+    /// Rule IDs to include. Empty with no paths means every ready candidate whose
+    /// outlook is `delete`.
     #[serde(default)]
     pub rule_ids: Vec<String>,
     #[serde(default)]
@@ -55,7 +63,29 @@ fn default_risk() -> LoginRisk {
     LoginRisk::None
 }
 
+/// Whether `c` goes into the plan. Something the outlook wants to keep, or cannot judge,
+/// needs to be asked for.
 pub fn selected(c: &Candidate, s: &Selection) -> bool {
+    if !eligible(c, s) {
+        return false;
+    }
+    if s.paths.contains(&c.path) {
+        return true;
+    }
+    let verdict = c.outlook.as_ref().map(|o| o.verdict);
+    if s.rule_ids.contains(&c.rule_id) {
+        // A project rule names a kind of folder in many checkouts, not this one.
+        return !is_project(&c.rule_id) || verdict != Some(Verdict::Keep);
+    }
+    verdict == Some(Verdict::Delete)
+}
+
+fn is_project(rule_id: &str) -> bool {
+    rule_id.starts_with("project:")
+}
+
+/// Whether the selection covers `c` and nothing forbids deleting it, whatever its outlook.
+pub fn eligible(c: &Candidate, s: &Selection) -> bool {
     if c.status != CandidateStatus::Ready
         || c.action == Action::Keep
         || c.login_risk > s.max_login_risk
@@ -89,6 +119,8 @@ pub fn make_plan(eval: &Evaluation, sel: &Selection, homes: &[PathBuf]) -> Plan 
                 dev: m.dev(),
                 ino: m.ino(),
                 require_merged: false,
+                require_no_unfinished: is_project(&c.rule_id) && !sel.paths.contains(&c.path),
+                finished_commit: None,
             })
         })
         .collect();
@@ -159,7 +191,16 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
             );
             continue;
         }
-        let live_c = if item.rule_id.starts_with("project:") {
+        if item.require_no_unfinished {
+            let why = item.path.parent().and_then(|project| {
+                crate::projects::unfinished(project, item.finished_commit.as_deref())
+            });
+            if let Some(why) = why {
+                skip(&mut rep, format!("checkout {why}"));
+                continue;
+            }
+        }
+        let live_c = if is_project(&item.rule_id) {
             crate::projects::revalidate(&item.path, &item.rule_id)
         } else {
             live.candidates
@@ -257,6 +298,11 @@ mod tests {
             action: Action::DeleteContents,
             status,
             note: None,
+            outlook: Some(crate::outlook::Outlook {
+                verdict: Verdict::Delete,
+                why: "".into(),
+                if_deleted: "".into(),
+            }),
             home: "/".into(),
         }
     }
@@ -303,20 +349,89 @@ mod tests {
     fn apply_rechecks_that_the_checkout_is_merged() {
         use crate::git::tests::{merge_topic, repo, run};
         let d = repo("apply");
+        run(&d, &["remote", "add", "origin", "https://github.com/o/r"]);
         merge_topic(&d);
-        let live = Evaluation {
-            candidates: crate::projects::find(&d, 2, 0)
-                .into_iter()
-                .map(|a| a.candidate)
-                .collect(),
-            protected: vec![],
-        };
+        let live = judged(&d);
         let mut plan = make_plan(&live, &Selection::default(), &[]);
         plan.items[0].require_merged = true;
         assert_eq!(apply(&plan, &live, &[], true).removed.len(), 1);
 
         // Work resumed between planning and applying.
         run(&d, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        assert_eq!(apply(&plan, &live, &[], false).skipped.len(), 1);
+        assert!(d.join("target").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn judged(d: &Path) -> Evaluation {
+        let mut found = crate::projects::find(d, 2, 0);
+        crate::projects::judge(&mut found, 0, None);
+        Evaluation {
+            candidates: found.into_iter().map(|a| a.candidate).collect(),
+            protected: vec![],
+        }
+    }
+
+    #[test]
+    fn plan_follows_the_outlook_unless_told_otherwise() {
+        let everything = Selection::default();
+        let by_rule = |id: &str| Selection {
+            rule_ids: vec![id.into()],
+            ..Default::default()
+        };
+        let by_path = Selection {
+            paths: vec!["/w/a/target".into()],
+            ..Default::default()
+        };
+        use Verdict::*;
+        // (rule, verdict, selected by default, by rule, by path)
+        for (rule, verdict, default, rule_sel, path_sel) in [
+            ("npm", Some(Delete), true, true, true),
+            ("npm", Some(Ask), false, true, true),
+            ("npm", Some(Keep), false, true, true),
+            ("npm", None, false, true, true),
+            ("project:rust:target", Some(Delete), true, true, true),
+            ("project:rust:target", Some(Ask), false, true, true),
+            ("project:rust:target", Some(Keep), false, false, true),
+        ] {
+            let mut c = cand(
+                Path::new("/w/a/target"),
+                LoginRisk::None,
+                CandidateStatus::Ready,
+            );
+            c.rule_id = rule.into();
+            c.outlook = verdict.map(|verdict| crate::outlook::Outlook {
+                verdict,
+                why: "".into(),
+                if_deleted: "".into(),
+            });
+            let got = [&everything, &by_rule(rule), &by_path].map(|s| selected(&c, s));
+            assert_eq!(got, [default, rule_sel, path_sel], "{rule} {verdict:?}");
+            // An outlook never makes something removable that was not.
+            c.status = CandidateStatus::Protected;
+            for s in [&everything, &by_rule(rule), &by_path] {
+                assert!(!selected(&c, s));
+            }
+        }
+    }
+
+    #[test]
+    fn apply_skips_checkouts_where_work_went_on() {
+        use crate::git::tests::{repo, run};
+        let d = repo("resumed");
+        run(&d, &["remote", "add", "origin", "https://github.com/o/r"]);
+        run(&d, &["update-ref", "refs/remotes/origin/topic", "topic"]);
+        let live = judged(&d);
+        let mut plan = make_plan(&live, &Selection::default(), &[]);
+        assert_eq!(apply(&plan, &live, &[], true).removed.len(), 1);
+
+        run(&d, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        assert_eq!(apply(&plan, &live, &[], false).skipped.len(), 1);
+        // The same commit, now known to be the end of a finished pull request.
+        plan.items[0].finished_commit = crate::git::inspect(&d).commit;
+        assert_eq!(apply(&plan, &live, &[], true).removed.len(), 1);
+
+        std::fs::write(d.join("new.rs"), "").unwrap();
         assert_eq!(apply(&plan, &live, &[], false).skipped.len(), 1);
         assert!(d.join("target").exists());
         std::fs::remove_dir_all(&d).unwrap();

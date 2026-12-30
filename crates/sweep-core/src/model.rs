@@ -127,6 +127,9 @@ pub struct Candidate {
     pub status: CandidateStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Whether to keep it, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlook: Option<crate::outlook::Outlook>,
     /// Home directory this candidate belongs to.
     pub home: PathBuf,
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -76,6 +76,14 @@ struct Ctx<'a> {
     updates: Mutex<HashMap<PathBuf, DirRec>>,
     reused: AtomicU64,
     rescanned: AtomicU64,
+    /// Newest file times, for [`measure`].
+    times: Option<Times>,
+}
+
+#[derive(Default)]
+struct Times {
+    used: AtomicI64,
+    modified: AtomicI64,
 }
 
 /// Entries directly inside one directory.
@@ -153,6 +161,7 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
         updates: Mutex::new(HashMap::new()),
         reused: AtomicU64::new(0),
         rescanned: AtomicU64::new(0),
+        times: None,
     };
     let w = walk(root, opts.depth, &ctx, false);
     let Ctx {
@@ -336,6 +345,12 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
     };
     let own = meta.blocks() * 512;
     if !meta.is_dir() {
+        // Directories do not count: listing them, as a scan does, updates their access time.
+        if let Some(t) = &ctx.times {
+            let used = meta.mtime().max(meta.ctime()).max(meta.atime());
+            t.used.fetch_max(used, Ordering::Relaxed);
+            t.modified.fetch_max(meta.mtime(), Ordering::Relaxed);
+        }
         if meta.nlink() > 1
             && !ctx
                 .seen_inodes
@@ -501,8 +516,19 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
     }
 }
 
-/// Total size only, no children, no index.
-pub fn size_of(path: &Path) -> (u64, Option<DenyReason>) {
+pub struct Measured {
+    pub bytes: u64,
+    /// Set when part of it could not be read, so the rest may be incomplete.
+    pub denied: Option<DenyReason>,
+    /// When any file was last read, written or linked. File systems mounted with `noatime`
+    /// do not record reads.
+    pub last_used: Option<i64>,
+    /// When the contents of any file last changed.
+    pub last_modified: Option<i64>,
+}
+
+/// Totals only, no children, no index.
+pub fn measure(path: &Path) -> Measured {
     let opts = ScanOptions {
         depth: 0,
         top: 0,
@@ -523,9 +549,22 @@ pub fn size_of(path: &Path) -> (u64, Option<DenyReason>) {
         updates: Mutex::new(HashMap::new()),
         reused: AtomicU64::new(0),
         rescanned: AtomicU64::new(0),
+        times: Some(Times::default()),
     };
     let w = walk(path, 0, &ctx, true);
-    (w.node.bytes, w.denied.first().map(|(_, r)| *r))
+    let times = ctx.times.unwrap_or_default();
+    let known = |t: AtomicI64| Some(t.into_inner()).filter(|t| *t > 0);
+    Measured {
+        bytes: w.node.bytes,
+        denied: w.denied.first().map(|(_, r)| *r),
+        last_used: known(times.used),
+        last_modified: known(times.modified),
+    }
+}
+
+/// Whole days between a file time and now. Times in the future count as now.
+pub fn days_since(unix: i64) -> u64 {
+    (now_unix() as i64 - unix).max(0) as u64 / 86400
 }
 
 #[cfg(test)]
@@ -556,6 +595,22 @@ mod tests {
         let rep = scan(&d, &options(Some(later)), &GenericPlatform);
         assert!(!rep.root.incomplete);
         assert!(rep.root.bytes >= 2 << 20);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn measure_finds_the_newest_file_times() {
+        let d = tmp("times");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        assert_eq!(measure(&d).last_used, None);
+        let f = std::fs::File::create(d.join("a/b/f")).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(90 * 86400 + 60);
+        f.set_modified(old).unwrap();
+        let m = measure(&d);
+        assert_eq!(m.last_modified.map(days_since), Some(90));
+        // Creating the file is a use, whatever its modification time says.
+        assert_eq!(m.last_used.map(days_since), Some(0));
+        assert_eq!(days_since(i64::MAX), 0);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -2,8 +2,10 @@
 //! Platform specifics live behind [`platform::Platform`].
 
 pub mod git;
+pub mod host;
 pub mod index;
 pub mod model;
+pub mod outlook;
 pub mod overview;
 pub mod plan;
 pub mod platform;

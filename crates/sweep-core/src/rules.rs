@@ -1,6 +1,7 @@
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
+use crate::outlook::{self, Reuse};
 use crate::platform::{Platform, Running};
-use crate::scan::size_of;
+use crate::scan::{days_since, measure};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,9 @@ pub struct Rule {
     /// Among matches that differ only by a trailing version number, keep the newest.
     #[serde(default)]
     pub keep_latest: bool,
+    /// "unlikely" for leftovers that nothing uses again, however recent they are.
+    #[serde(default)]
+    pub reuse: Reuse,
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -207,12 +211,13 @@ pub fn evaluate(
     let mut candidates: Vec<Candidate> = jobs
         .par_iter()
         .map(|(rule, path, home)| {
-            let (bytes, denied) = size_of(path);
+            let m = measure(path);
+            let bytes = m.bytes;
             let shields_protected =
                 rule.action == Action::Delete && protected.iter().any(|p| p.starts_with(path));
             let status = if rule.action == Action::Keep || shields_protected {
                 CandidateStatus::Protected
-            } else if let Some(reason) = denied.filter(|_| bytes == 0) {
+            } else if let Some(reason) = m.denied.filter(|_| bytes == 0) {
                 CandidateStatus::Unreadable {
                     hint: platform.deny_hint(path, reason).0,
                 }
@@ -224,7 +229,7 @@ pub fn evaluate(
                     CandidateStatus::BlockedRunning { apps }
                 }
             };
-            Candidate {
+            let mut c = Candidate {
                 rule_id: rule.id.clone(),
                 title: rule.title.clone(),
                 path: path.clone(),
@@ -235,8 +240,13 @@ pub fn evaluate(
                 action: rule.action,
                 status,
                 note: rule.note.clone(),
+                outlook: None,
                 home: home.clone(),
-            }
+            };
+            // What could not be read may be newer than the rest.
+            let unused_days = m.last_used.filter(|_| m.denied.is_none()).map(days_since);
+            c.outlook = Some(outlook::for_cache(&c, rule.reuse, unused_days));
+            c
         })
         .collect();
 
