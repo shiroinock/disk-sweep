@@ -8,6 +8,7 @@ AI エージェントと、それを承認する人のためのディスク整�
 
 - **すべて JSON で出力**:バイト数と、人が読みやすい表記の両方を返します。
 - **ログインへの影響が分かる**:候補ごとに `login_risk` が付きます。ブラウザのプロファイル、Playwright や DevTools MCP のプロファイル、キーチェーンは、`Caches` の下にあっても保護します。
+- **まだ役に立つかが分かる**:候補ごとに `outlook`(`keep` 残す・`delete` 消す・`ask` 人が決める)が付きます。わけと、消したあとに起きることを1行ずつ添えます。
 - **起動中のアプリを考慮する**:起動中のアプリのキャッシュは削除せず、`blocked_running` として報告します。macOS では NSWorkspace のバンドル ID で判定します。
 - **見えない部分を正直に報告する**:`overview` は、ボリュームの使用量と実際に計測できた量を比べます。読めなかった場所は、理由(Unix のパーミッションか、macOS のプライバシー保護(TCC)か)と、人が自分で実行するためのコマンドと一緒に一覧にします。エージェントにはパスワードを求めないよう指示しています。
 - **計画してから適用する**:エージェントは計画ファイルを作るだけです。適用するときは、各項目を最新のルールで評価し直し、状態が変わったものは飛ばします。MCP サーバーは、`--allow-apply` を付けて起動しない限り削除できません。
@@ -58,6 +59,7 @@ disk-sweep scan ~/Library --depth 2       # サイズのツリーと大きいフ
 disk-sweep candidates --human             # 既知のキャッシュ・ビルド成果物・VM イメージ・保護対象
 disk-sweep projects ~/code --min-idle-days 30   # 放置されたプロジェクトの node_modules など
 disk-sweep projects ~/code --merged-only        # ブランチがマージ済みの worktree だけ
+disk-sweep projects ~/code --ask-host           # GitHub にも聞く(アーカイブ済みか、PR は終わったか)
 disk-sweep plan --projects ~/code --project-merged-only --rule project:rust:target
 disk-sweep plan --rule npm-cache --rule xcode-derived-data
 disk-sweep apply --plan /tmp/disk-sweep-123.plan.json        # 試し実行(削除しない)
@@ -67,6 +69,23 @@ disk-sweep apply --plan /tmp/disk-sweep-123.plan.json --yes  # 削除する
 `--merged-only` は、タスクごとに worktree を作る使い方に向いています。終わったと確かめられないもの(未コミットや未追跡のファイルがある、マージされていない、そのブランチでコミットしていない、detached HEAD、`develop` や `release/*` のような使い続けるブランチ、サブモジュールがある、git で追跡していないプロジェクト)は残し、理由を `excluded` に出します。Git LFS などのフィルタは動かさないので、対象のファイルに触った checkout は `filters_not_run` として残ります。見分けられるのはマージコミットだけなので、squash や rebase で取り込んだブランチは未マージとして扱います。手元の参照だけを見るため、先に `git fetch` してください。既定ブランチは `origin/HEAD` が指すものです。無ければすべて `unknown` として残るので、`git remote set-head origin -a` を実行してください。`assume-unchanged` や `skip-worktree` を付けたファイルがある checkout も `unknown` として残します。`apply` は削除の直前にもう一度確かめます。git 2.31 以降が必要です。
 
 cargo がコンパイル中の `target` と、中のプログラムが動いている成果物のフォルダは `blocked_running` になります。`node_modules` を使う Node の開発サーバーのように、外にあるインタプリタが動かすプログラムは見分けられません。
+
+### 残す・消す・人が決める
+
+作り直せるものでも、明日また使うなら消す意味はありません。候補ごとに `outlook`(`verdict`・`why`・`if_deleted`)を付けます。CLI の JSON でも MCP でも同じ内容です。
+
+| | `keep`(残す) | `delete`(消す) | `ask`(人が決める) |
+|---|---|---|---|
+| キャッシュ(npm・Go・uv など) | 30日以内に、中のファイルを読んだ・書いた・リンクした | 30日使っていない、または古い更新パッケージのような残り物 | 作り直せない、ログアウトするおそれがある、いつ使ったか分からない |
+| ビルド成果物 | 使用中、未コミットや未 push の作業がある、PR が開いている、30日以内に使った | 未コミットも未 push も無く、さらに、マージ済み・アーカイブ済み・PR が終わった・30日使っていない、のどれか | 古いが、git の外にある、remote が無い、git やホストでは判断できない |
+
+- `plan` は、`--rule` も `--path` も付けなければ `delete` のものだけを入れます。`--rule` を付けると、そのルールの残りも入れます(プロジェクトの `keep` は除く)。`--path` は、名指ししたものをそのまま入れます。入れなかったものと理由は `excluded` に出します。起動中のアプリ・保護対象・ログインへの影響の確認は、`outlook` に関係なく今までどおりです。
+- `apply` は、計画のあとで未コミットや未 push の作業ができた checkout を飛ばします(`--path` で選んだものを除く)。
+- プロジェクトの30日は、`--min-idle-days` / `--project-min-idle-days` で変えられます。
+- 読み取りの時刻を記録しないファイルシステム(`noatime`)では、読むだけのキャッシュは使っていないように見えます。
+- `projects` は `local_folders` も出します。remote が無く、30日間ファイルが変わっていないプロジェクトです。ほかに写しが無いかもしれないので、必ず `ask` とし、計画には入れられません。
+
+`--ask-host`(`plan` では `--project-ask-host`)を付けると、リポジトリがアーカイブ済みか、ブランチの PR が開いている・マージ済み・閉じているのどれかをホストに聞きます。通信と [`gh`](https://cli.github.com) の認証を使うので、付けたときだけ動きます。リポジトリとブランチの名前を送る先は、その remote のホストだけです。PR が終わったとみなすのは、checkout が PR の最後のコミットにあるときだけです。squash マージもこれで見分けられます。答えが得られないとき(`gh` が無い、権限が無い、PR が元のリポジトリにあるフォークなど)は `unknown` とし、古いというだけでは `delete` にしません。
 
 MCP サーバーとスキルの登録は `disk-sweep setup --yes` で行えます。`disk-sweep skill` でスキルの中身を出力することもできます。
 
