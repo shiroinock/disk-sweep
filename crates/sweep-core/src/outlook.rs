@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 /// Untouched for this many days counts as no longer used.
 pub const STALE_DAYS: u64 = 30;
 
+/// From how many days on a project counts as no longer used, given how long the listed ones
+/// have to be idle. Listing more must not make more of them look unused.
+pub fn stale_days(min_idle_days: Option<u64>) -> u64 {
+    min_idle_days.unwrap_or(0).max(STALE_DAYS)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -125,6 +131,8 @@ pub struct ProjectFacts<'a> {
     pub unused_days: u64,
     /// From this many days on it counts as no longer used.
     pub stale_days: u64,
+    /// Part of it could not be read, and may have been used later than the rest.
+    pub unreadable: bool,
     /// `None` outside git.
     pub git: Option<&'a GitInfo>,
     /// `None` unless the human asked to query the host.
@@ -153,6 +161,45 @@ pub fn finished_commit<'a>(git: &'a GitInfo, host: Option<&HostInfo>) -> Option<
     git.commit.as_deref().filter(|_| over)
 }
 
+/// Why something the human did not name is no longer to be deleted, although it was when the
+/// plan was made. `used_since`: its files were read, written or linked after that.
+pub fn no_longer_delete(now: Option<&Outlook>, used_since: bool) -> Option<String> {
+    let Some(now) = now else {
+        return Some("could not tell whether it is still to be deleted".into());
+    };
+    match now.verdict {
+        Verdict::Keep => Some(format!("now to be kept: {}", now.why)),
+        Verdict::Ask => Some(format!("now for the human to decide: {}", now.why)),
+        // Finished work counts as `Delete` however recent, but only as it was then.
+        Verdict::Delete => used_since.then(|| "was used after the plan was made".into()),
+    }
+}
+
+/// Work that the checkout around something the human named has gained since the plan was
+/// made. What was there already was the human's choice.
+pub fn new_work(then: Option<&GitInfo>, now: Option<&GitInfo>) -> Option<&'static str> {
+    const UNKNOWN: &str = "git can no longer tell whether there is unfinished work";
+    let Some(now) = now else {
+        return then.map(|_| UNKNOWN);
+    };
+    let was = |f: fn(&GitInfo) -> Option<bool>| then.and_then(f);
+    let same_commit = then.is_some_and(|t| t.commit.is_some() && t.commit == now.commit);
+    if now.uncommitted == Some(true) && was(|g| g.uncommitted) != Some(true) {
+        return Some("has new uncommitted or untracked files");
+    }
+    if now.unpushed == Some(true) && !(same_commit && was(|g| g.unpushed) == Some(true)) {
+        return Some("has new commits that are not on a remote");
+    }
+    let lost = |f: fn(&GitInfo) -> Option<bool>| was(f).is_some() && f(now).is_none();
+    (lost(|g| g.uncommitted) || lost(|g| g.unpushed)).then_some(UNKNOWN)
+}
+
+/// Whether what the host said about `then` still holds for `now`: it was about one commit
+/// of one branch.
+pub fn same_checkout(then: &GitInfo, now: &GitInfo) -> bool {
+    then.commit.is_some() && then.commit == now.commit && then.branch == now.branch
+}
+
 /// For build artifacts in project folders.
 pub fn for_project(c: &Candidate, f: &ProjectFacts) -> Outlook {
     outlook(c, settled(c).unwrap_or_else(|| judge_project(f)))
@@ -166,7 +213,7 @@ fn judge_project(f: &ProjectFacts) -> Decision {
         if stale {
             ask(format!("{used}, but {why}"))
         } else {
-            keep(used.clone())
+            keep(format!("{used}; {why}"))
         }
     };
     let Some(git) = f.git else {
@@ -177,6 +224,9 @@ fn judge_project(f: &ProjectFacts) -> Decision {
     }
     if f.host.is_some_and(|h| h.pull_request == PullRequest::Open) {
         return keep("its pull request is still open");
+    }
+    if f.unreadable {
+        return ask("part of it could not be read, so nothing tells when it was last used");
     }
     if git.has_remote == Some(false) {
         return unclear("the repository has no remote");
@@ -306,6 +356,7 @@ mod tests {
         let facts = ProjectFacts {
             unused_days: 999,
             stale_days: 0,
+            unreadable: false,
             git: Some(&git),
             host: Some(&h),
         };
@@ -398,12 +449,19 @@ mod tests {
                 let facts = ProjectFacts {
                     unused_days,
                     stale_days: STALE_DAYS,
+                    unreadable: false,
                     git: *git,
                     host: host.as_ref(),
                 };
                 let got = for_project(&c, &facts);
                 assert_eq!(got.verdict, *want, "case {i}, {unused_days} days: {got:?}");
                 assert_eq!(got, for_project(&c, &facts));
+                // What could not be read may have been used since.
+                let facts = ProjectFacts {
+                    unreadable: true,
+                    ..facts
+                };
+                assert_ne!(for_project(&c, &facts).verdict, Delete, "case {i}");
             }
         }
     }
@@ -417,6 +475,106 @@ mod tests {
         assert!(unfinished(&git, Some("c1")).is_none());
         git.commit = None;
         assert!(unfinished(&git, None).is_some());
+    }
+
+    #[test]
+    fn unreadable_parts_leave_it_to_the_human() {
+        let c = cand(Kind::BuildArtifact);
+        let merged = GitInfo {
+            state: MergeState::Merged,
+            ..clean()
+        };
+        for unused_days in [0, 999] {
+            let facts = ProjectFacts {
+                unused_days,
+                stale_days: STALE_DAYS,
+                unreadable: true,
+                git: Some(&merged),
+                host: None,
+            };
+            assert_eq!(for_project(&c, &facts).verdict, Ask);
+        }
+    }
+
+    #[test]
+    fn listing_more_does_not_make_more_look_unused() {
+        for (min_idle, want) in [(None, 30), (Some(0), 30), (Some(7), 30), (Some(60), 60)] {
+            assert_eq!(stale_days(min_idle), want, "{min_idle:?}");
+        }
+    }
+
+    #[test]
+    fn only_what_is_still_to_be_deleted_is_deleted() {
+        let now = |verdict| Outlook {
+            verdict,
+            why: "w".into(),
+            if_deleted: "".into(),
+        };
+        for (verdict, used_since, goes) in [
+            (Some(Delete), false, true),
+            (Some(Delete), true, false),
+            (Some(Keep), false, false),
+            (Some(Ask), false, false),
+            (None, false, false),
+        ] {
+            let why = no_longer_delete(verdict.map(now).as_ref(), used_since);
+            assert_eq!(why.is_none(), goes, "{verdict:?} {used_since}");
+        }
+    }
+
+    #[test]
+    fn named_paths_only_stop_at_new_work() {
+        let git = |uncommitted, unpushed, commit: &str| GitInfo {
+            uncommitted,
+            unpushed,
+            commit: Some(commit.into()),
+            ..clean()
+        };
+        let (yes, no) = (Some(true), Some(false));
+        let clean = git(no, no, "c1");
+        let dirty = git(yes, no, "c1");
+        let ahead = git(no, yes, "c1");
+        let unclear = git(None, no, "c1");
+        for (i, (then, now, goes)) in [
+            (Some(&clean), Some(&clean), true),
+            (Some(&clean), Some(&git(no, no, "c2")), true),
+            (Some(&clean), Some(&dirty), false),
+            (Some(&clean), Some(&git(no, yes, "c2")), false),
+            // The remote was removed.
+            (Some(&clean), Some(&ahead), false),
+            // Known when it was named.
+            (Some(&dirty), Some(&dirty), true),
+            (Some(&ahead), Some(&ahead), true),
+            (Some(&ahead), Some(&git(no, yes, "c2")), false),
+            (Some(&dirty), Some(&ahead), false),
+            (Some(&unclear), Some(&unclear), true),
+            (Some(&unclear), Some(&dirty), false),
+            (None, None, true),
+            (None, Some(&dirty), false),
+            // It could be told before.
+            (Some(&clean), Some(&unclear), false),
+            (Some(&clean), Some(&git(no, None, "c1")), false),
+            (Some(&clean), None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(new_work(then, now).is_none(), goes, "case {i}");
+        }
+    }
+
+    #[test]
+    fn what_the_host_said_is_about_one_commit_of_one_branch() {
+        let then = clean();
+        let mut now = clean();
+        assert!(same_checkout(&then, &now));
+        now.branch = Some("other".into());
+        assert!(!same_checkout(&then, &now));
+        now = clean();
+        now.commit = Some("c2".into());
+        assert!(!same_checkout(&then, &now));
+        now.commit = None;
+        assert!(!same_checkout(&now, &now));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use sweep_core::model::{CandidateStatus, LoginRisk};
 use sweep_core::outlook::{Verdict, STALE_DAYS};
 use sweep_core::plan::{self, Plan, Selection};
 use sweep_core::platform::{self, Platform};
+use sweep_core::projects::Basis;
 use sweep_core::rules::{self, Evaluation};
 use sweep_core::scan::{CacheMode, ScanOptions};
 use sweep_core::{outlook, overview, projects};
@@ -216,7 +217,7 @@ pub fn projects(a: &ProjectArgs) -> Result<Value> {
         .into_iter()
         .filter(|p| p.candidate.bytes >= min)
         .collect();
-    let stale_days = a.min_idle_days.filter(|d| *d > 0).unwrap_or(STALE_DAYS);
+    let stale_days = outlook::stale_days(a.min_idle_days);
     let gh = a.ask_host.then(Gh::find);
     projects::judge(&mut found, stale_days, gh.as_ref());
     let (found, excluded) = if a.merged_only {
@@ -290,17 +291,18 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
     if a.project_ask_host && a.project_roots.is_empty() {
         bail!("project_ask_host needs project_roots (--projects <root>)");
     }
-    let stale_days = a.project_min_idle_days.unwrap_or(STALE_DAYS);
+    // What to list and what counts as unused are two questions.
+    let stale_days = outlook::stale_days(a.project_min_idle_days);
     let min_idle_days =
         a.project_min_idle_days
             .unwrap_or(if a.project_merged_only || a.project_ask_host {
                 0
             } else {
-                stale_days
+                STALE_DAYS
             });
     let gh = a.project_ask_host.then(Gh::find);
     let mut excluded = Vec::new();
-    let mut finished_commits = HashMap::new();
+    let mut bases = HashMap::new();
     for root in &a.project_roots {
         // Do not ask about what cannot be in the plan anyway.
         let mut found: Vec<_> = projects::find(root, 6, min_idle_days)
@@ -314,13 +316,7 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
             excluded.extend(rest.iter().map(not_merged_json));
         }
         for x in &found {
-            if let Some(commit) = x
-                .git
-                .as_ref()
-                .and_then(|g| outlook::finished_commit(g, x.host.as_ref()))
-            {
-                finished_commits.insert(x.candidate.path.clone(), commit.to_string());
-            }
+            bases.insert(x.candidate.path.clone(), Basis::new(x, stale_days));
         }
         eval.candidates
             .extend(found.into_iter().map(|x| x.candidate));
@@ -334,7 +330,7 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
     let mut plan = plan::make_plan(&eval, &a.selection, &homes);
     for i in &mut plan.items {
         i.require_merged = a.project_merged_only && i.rule_id.starts_with("project:");
-        i.finished_commit = finished_commits.remove(&i.path);
+        i.basis = bases.get(&i.path).cloned();
     }
     let out = a.out.clone().unwrap_or_else(default_plan_path);
     std::fs::write(&out, serde_json::to_vec_pretty(&plan)?)?;
@@ -554,4 +550,70 @@ pub fn render_human(v: &Value) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn listing_recent_projects_does_not_plan_them() {
+        let d = std::env::temp_dir().join(format!("ds-ops-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let project = d.join("code/a");
+        std::fs::create_dir_all(project.join("target/debug")).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "").unwrap();
+        std::fs::write(project.join(".gitignore"), "target\n").unwrap();
+        // Clean and pushed, so only its age decides.
+        for args in [
+            "init -q -b topic",
+            "add .",
+            "-c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -qm init",
+            "remote add origin https://github.com/o/r",
+            "update-ref refs/remotes/origin/topic topic",
+        ] {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&project)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args(args.split(' '))
+                .status()
+                .unwrap();
+            assert!(ok.success(), "{args}");
+        }
+        let listed = projects(&ProjectArgs {
+            root: Some(d.join("code")),
+            min_idle_days: Some(0),
+            min_mb: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(listed["artifacts"][0]["outlook"]["verdict"], "keep");
+        for rule_ids in [vec![], vec!["project:rust:target".to_string()]] {
+            let plan = make_plan(
+                &platform::GenericPlatform,
+                &PlanArgs {
+                    target: TargetArgs {
+                        homes: vec![d.join("home")],
+                        ..Default::default()
+                    },
+                    selection: Selection {
+                        rule_ids,
+                        ..Default::default()
+                    },
+                    project_roots: vec![d.join("code")],
+                    project_min_idle_days: Some(0),
+                    out: Some(d.join("plan.json")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(plan["items"], 0, "{plan}");
+            assert!(plan["excluded"][0]["why"].is_string(), "{plan}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

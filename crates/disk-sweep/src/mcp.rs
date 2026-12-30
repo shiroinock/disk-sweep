@@ -17,7 +17,7 @@ Each has an `outlook`: `verdict` (`keep`, `delete`, or `ask` when only the human
 4) show the plan to the human. Deletion is permanent. Never ask for passwords: when a path needs admin rights, give the human the suggested command to run themselves. \
 Items with login_risk other than `none`, or `regenerable: false` (VM images, simulator data), need an explicit human decision.";
 
-const ASK_HOST: &str = "Ask each repository's host (e.g. GitHub), through the gh command, whether the repository is archived and whether the branch's pull request is open, merged or closed. Uses the network and the human's gh sign-in: set it only when the human asked for it. Without an answer the result is `unknown`.";
+const ASK_HOST: &str = "Ask each repository's host (e.g. GitHub), through the gh command, whether the repository is archived and whether the branch's pull request is open, merged or closed. Uses the network and the human's gh sign-in: set it only when the human asked for it. Only github.com and hosts gh is signed in to are asked. Without an answer the result is `unknown`.";
 
 fn schema(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
@@ -40,7 +40,7 @@ fn tools(allow_apply: bool) -> Value {
     for (k, v) in [
         (
             "rule_ids",
-            json!({"type": "array", "items": {"type": "string"}, "description": "Rule IDs to include."}),
+            json!({"type": "array", "items": {"type": "string"}, "description": "Rule IDs to include. Project rules (`project:...`) only take what the outlook advises to delete."}),
         ),
         (
             "paths",
@@ -61,7 +61,7 @@ fn tools(allow_apply: bool) -> Value {
         ),
         (
             "project_min_idle_days",
-            json!({"type": "integer", "description": "Only projects idle this long (default 30, or 0 with project_merged_only or project_ask_host)."}),
+            json!({"type": "integer", "description": "Only look at projects idle this long (default 30, or 0 with project_merged_only or project_ask_host). Does not make recent ones count as unused."}),
         ),
         (
             "project_merged_only",
@@ -92,7 +92,7 @@ fn tools(allow_apply: bool) -> Value {
         json!({"name": "rules", "description": "List the rule packs that classify locations.", "inputSchema": schema(json!({}), &[]), "annotations": {"readOnlyHint": true}}),
     ];
     list.push(json!({"name": "apply_plan", "description": if allow_apply {
-        "Apply a plan file. Re-checks every item against live rules first. dry_run defaults to true; pass dry_run=false only after the human approved this exact plan."
+        "Apply a plan file. Works out every item's outlook again and skips what is no longer to be deleted, with the reason. dry_run defaults to true; pass dry_run=false only after the human approved this exact plan."
     } else {
         "Disabled on this server: returns the command for the human to run. Start the server with --allow-apply to enable."
     }, "inputSchema": schema(json!({"plan_file": {"type": "string"}, "dry_run": {"type": "boolean"}}), &["plan_file"]), "annotations": {"destructiveHint": true}}));
