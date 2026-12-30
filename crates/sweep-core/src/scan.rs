@@ -156,13 +156,16 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
     let old = old.filter(|_| age.unwrap_or(u64::MAX) <= opts.max_age_secs);
 
     let mut note = None;
+    let mut changes_cut_short = false;
     let strategy = match &old {
         None => Strategy::Fresh,
         Some(idx) => match (journal, idx.journal_token.as_deref()) {
             (Some(j), Some(t)) => {
-                match j.changes_since(root, t, journal_deadline(Instant::now(), opts.deadline)) {
+                let until = journal_deadline(Instant::now(), opts.deadline);
+                match j.changes_since(root, t, until) {
                     Some(ch) => Strategy::Journal(ch),
                     None => {
+                        changes_cut_short = is_past(until);
                         note = Some("change journal unavailable for this interval; fell back to directory mtimes".into());
                         Strategy::Mtime
                     }
@@ -207,8 +210,9 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
     let mut index_path = None;
     // Records are only right together. A file with several links counts in the directory that
     // was reached first; next to a record of that one, a scan of the others would count it
-    // again. So an incomplete scan leaves the old index, if any, as it is.
-    if opts.cache != CacheMode::Off && !w.node.incomplete {
+    // again. So an incomplete scan leaves the old index, if any, as it is. So does one without
+    // time for the change journal: with a new token, what it missed would never be looked at.
+    if opts.cache != CacheMode::Off && !w.node.incomplete && !changes_cut_short {
         let mut dirs = old.map(|i| i.dirs).unwrap_or_default();
         dirs.extend(updates.into_inner().unwrap());
         index::prune(&mut dirs, root);
@@ -762,6 +766,69 @@ pub(crate) mod tests {
         assert!(!rep.root.incomplete && rep.root.bytes >= 2 << 20);
         let asked = slow.0.into_inner().unwrap();
         assert!(asked.len() == 1 && asked[0].unwrap() < deadline);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A journal that knows every change, but only tells without a deadline.
+    #[derive(Default)]
+    struct Journal {
+        now: AtomicU64,
+        changed: Mutex<Vec<(u64, PathBuf)>>,
+    }
+    impl crate::platform::ChangeJournal for Journal {
+        fn token(&self, _: &Path) -> Option<String> {
+            Some(self.now.load(Ordering::Relaxed).to_string())
+        }
+        fn changes_since(&self, _: &Path, t: &str, deadline: Option<Instant>) -> Option<Changes> {
+            if let Some(d) = deadline {
+                std::thread::sleep(d.saturating_duration_since(Instant::now()));
+                return None;
+            }
+            let since: u64 = t.parse().unwrap();
+            let changed = self.changed.lock().unwrap();
+            let new = changed.iter().filter(|(at, _)| *at > since);
+            Some(Changes {
+                dirs: new.map(|(_, dir)| dir.clone()).collect(),
+                ..Default::default()
+            })
+        }
+    }
+    impl Platform for Journal {
+        fn name(&self) -> &'static str {
+            "journal"
+        }
+        fn journal(&self) -> Option<&dyn crate::platform::ChangeJournal> {
+            Some(self)
+        }
+    }
+
+    #[test]
+    fn a_change_missed_for_lack_of_time_is_found_later() {
+        let d = tmp("missed");
+        std::env::set_var("DISK_SWEEP_CACHE_DIR", test_cache());
+        std::fs::write(d.join("f"), vec![1u8; 2 << 20]).unwrap();
+        let journal = Journal::default();
+        let all = ScanOptions::default();
+        scan(&d, &all, &journal);
+        let before = std::fs::read(index::index_path(&d)).unwrap();
+
+        // Grows in place, which the time of its directory does not show.
+        std::fs::write(d.join("f"), vec![1u8; 8 << 20]).unwrap();
+        journal.now.store(1, Ordering::Relaxed);
+        journal.changed.lock().unwrap().push((1, d.clone()));
+        let rushed = ScanOptions {
+            deadline: Some(Instant::now() + Duration::from_secs(2)),
+            ..ScanOptions::default()
+        };
+        let rep = scan(&d, &rushed, &journal);
+        assert!(!rep.root.incomplete && rep.cache.strategy == "mtime");
+        assert!(rep.root.bytes < 8 << 20);
+
+        let rep_after = scan(&d, &all, &journal);
+        assert_eq!(rep_after.cache.strategy, "journal");
+        assert!(rep_after.root.bytes >= 8 << 20, "{:?}", rep_after.root);
+        assert!(rep.cache.index_path.is_none());
+        assert_ne!(std::fs::read(index::index_path(&d)).unwrap(), before);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
