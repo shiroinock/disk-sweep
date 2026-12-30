@@ -124,7 +124,7 @@ enum Cmd {
         /// Only clean checkouts whose branch was merged into origin's default branch.
         #[arg(long)]
         merged_only: bool,
-        /// Ask each repository's host, through `gh`, whether it is archived and whether the
+        /// Ask github.com, through `gh`, whether each repository is archived and whether the
         /// branch's pull request is over. Uses the network and your gh sign-in.
         #[arg(long)]
         ask_host: bool,

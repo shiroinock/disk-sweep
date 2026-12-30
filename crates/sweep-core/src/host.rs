@@ -1,18 +1,15 @@
-//! What the host of a repository (GitHub or GitHub Enterprise) says about it, through `gh`.
-//! Only used when the human asks for it. The repository's name goes to its own host and
-//! nowhere else, and only if that is github.com or a host `gh` is signed in to. Anything
-//! that goes wrong is `Unknown`.
+//! What github.com says about a repository there, through `gh`. Only used when the human asks
+//! for it. No other host is asked: remotes can name any, and `gh` would send some of them its
+//! stored token. Anything that goes wrong is `Unknown`.
 
 use crate::git::{self, GitInfo, Head};
 use crate::platform::find_program;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,8 +169,6 @@ pub struct Gh {
     timeout: Duration,
     /// After one query hangs, the rest would too.
     gave_up: AtomicBool,
-    /// Hosts other than github.com, and whether `gh` has a stored sign-in for them.
-    signed_in: Mutex<HashMap<String, bool>>,
 }
 
 impl Gh {
@@ -182,7 +177,6 @@ impl Gh {
             program: Some(program),
             timeout,
             gave_up: AtomicBool::new(false),
-            signed_in: Mutex::default(),
         }
     }
 
@@ -197,23 +191,20 @@ impl Gh {
             program: None,
             timeout: Duration::ZERO,
             gave_up: AtomicBool::new(false),
-            signed_in: Mutex::default(),
         }
     }
 
-    /// Runs `gh` about `host` and returns what it printed if it succeeded.
-    fn run(&self, host: &str, args: &[&str], output: Stdio) -> Option<Vec<u8>> {
+    /// Runs `gh` and returns what it printed if it succeeded.
+    fn run(&self, args: &[&str]) -> Option<Vec<u8>> {
         if self.gave_up.load(Ordering::Relaxed) {
             return None;
         }
         let mut cmd = Command::new(self.program.as_ref()?);
-        // `gh` sends these to whatever host it is told to ask, and prefers them to the
-        // stored sign-in. Which host they are meant for is only known for github.com.
+        #[cfg(test)]
+        cmd.envs(tests::FAKE_TOKENS);
+        // Not meant for github.com.
         cmd.env_remove("GH_ENTERPRISE_TOKEN")
             .env_remove("GITHUB_ENTERPRISE_TOKEN");
-        if host != GITHUB {
-            cmd.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
-        }
         let mut child = cmd
             .args(args)
             // Not in a repository, whose config `gh` might read.
@@ -222,7 +213,7 @@ impl Gh {
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             // The MCP server's stdin carries the protocol.
             .stdin(Stdio::null())
-            .stdout(output)
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
@@ -252,30 +243,16 @@ impl Gh {
         status.success().then_some(out)
     }
 
-    /// Remotes can name any host, so ask only those the human already trusts with a sign-in.
-    fn may_ask(&self, host: &str) -> bool {
-        if host == GITHUB {
-            return true;
-        }
-        let mut known = self.signed_in.lock().unwrap_or_else(|e| e.into_inner());
-        *known.entry(host.to_string()).or_insert_with(|| {
-            // Looks the token up without using the network (`gh auth status` tries it out).
-            // Nothing here reads the token.
-            let args = ["auth", "token", "--hostname", host];
-            self.run(host, &args, Stdio::null()).is_some()
-        })
-    }
-
-    /// A read-only request to `host`.
+    /// A read-only request to `host`, which has to be github.com.
     fn get(&self, host: &str, endpoint: &str, fields: &[String]) -> Option<Value> {
-        if !self.may_ask(host) {
+        if host != GITHUB {
             return None;
         }
         let mut args = vec!["api", "--method", "GET", "--hostname", host, endpoint];
         for f in fields {
             args.extend(["-f", f]);
         }
-        serde_json::from_slice(&self.run(host, &args, Stdio::piped())?).ok()
+        serde_json::from_slice(&self.run(&args)?).ok()
     }
 
     fn about(&self, repo: &Repo) -> Option<Value> {
@@ -321,8 +298,8 @@ impl Gh {
     /// `heads`: branches on `repo`'s host that may hold what is checked out; `complete` if
     /// there can be no others.
     fn ask(&self, repo: &Repo, git: &GitInfo, heads: &[Head<Repo>], complete: bool) -> HostInfo {
-        if !self.may_ask(&repo.host) {
-            return HostInfo::unknown("gh is not signed in to the host of the remote");
+        if repo.host != GITHUB {
+            return HostInfo::unknown("only github.com is asked, and the remote is elsewhere");
         }
         let Some(about) = self.about(repo) else {
             return HostInfo::unknown("gh got no answer from the host");
@@ -416,7 +393,16 @@ pub(crate) mod tests {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
+    /// Always given to the fake `gh`, in place of real ones that the tests may have inherited.
+    pub(super) const FAKE_TOKENS: [(&str, &str); 4] = [
+        ("GH_TOKEN", "fake-a"),
+        ("GITHUB_TOKEN", "fake-b"),
+        ("GH_ENTERPRISE_TOKEN", "fake-c"),
+        ("GITHUB_ENTERPRISE_TOKEN", "fake-d"),
+    ];
+
     /// A `gh` that logs its arguments and tokens and answers from files; no file means failure.
+    /// Of a token that is not a fake one, it only logs that it was there.
     pub(crate) fn fake_gh(tag: &str, repo: &str, pulls: &str) -> (Gh, PathBuf) {
         let d = std::env::temp_dir().join(format!("ds-gh-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -427,7 +413,16 @@ pub(crate) mod tests {
             }
         }
         let script = format!(
-            "#!/bin/sh\necho \"$*\" >> '{0}/log'\necho \"$GH_TOKEN $GITHUB_TOKEN $GH_ENTERPRISE_TOKEN $GITHUB_ENTERPRISE_TOKEN\" >> '{0}/env'\nif [ \"$1\" = auth ]; then echo stored; test -e '{0}/signed-in'; exit; fi\ncase \"$6\" in\n*/pulls) cat '{0}/pulls' ;;\n*) cat '{0}/repo' ;;\nesac\n",
+            r#"#!/bin/sh
+[ "$1" = x ] && exit
+seen() {{ case "$1" in fake-*|"") printf %s "$1" ;; *) printf set ;; esac; }}
+echo "$*" >> '{0}/log'
+echo "$(seen "$GH_TOKEN") $(seen "$GITHUB_TOKEN") $(seen "$GH_ENTERPRISE_TOKEN") $(seen "$GITHUB_ENTERPRISE_TOKEN")" >> '{0}/env'
+case "$6" in
+*/pulls) cat '{0}/pulls' ;;
+*) cat '{0}/repo' ;;
+esac
+"#,
             d.display()
         );
         (gh_script(&d, &script, Duration::from_secs(20)), d)
@@ -439,7 +434,12 @@ pub(crate) mod tests {
         std::fs::set_permissions(&gh, PermissionsExt::from_mode(0o755)).unwrap();
         // Another test forking right now can hold the script open (ETXTBSY).
         for _ in 0..100 {
-            match Command::new(&gh).arg("x").stdout(Stdio::null()).spawn() {
+            match Command::new(&gh)
+                .arg("x")
+                .envs(FAKE_TOKENS)
+                .stdout(Stdio::null())
+                .spawn()
+            {
                 Ok(mut c) => {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -447,9 +447,6 @@ pub(crate) mod tests {
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(10)),
             }
-        }
-        for log in ["log", "env"] {
-            let _ = std::fs::remove_file(d.join(log));
         }
         Gh::new(gh, timeout)
     }
@@ -620,48 +617,51 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_hosts_with_a_sign_in_are_asked_and_none_gets_a_token_from_the_environment() {
-        const TOKENS: [&str; 4] = [
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "GH_ENTERPRISE_TOKEN",
-            "GITHUB_ENTERPRISE_TOKEN",
-        ];
-        for t in TOKENS {
-            std::env::set_var(t, format!("secret-{t}"));
-        }
-        let read = |d: &Path, f: &str| std::fs::read_to_string(d.join(f)).unwrap();
-        // The second is GitHub's own, but not the host that `GH_TOKEN` is for.
-        for (i, host) in ["evil.example.com", "evil.ghe.com"].into_iter().enumerate() {
+    fn only_github_is_asked() {
+        // The stored token for github.com would also go to the first.
+        for (i, host) in ["evil.github.com", "evil.ghe.com", "git.example.com"]
+            .into_iter()
+            .enumerate()
+        {
             let there = parse_remote(&format!("https://{host}/o/r")).unwrap();
             let heads = [head(there.clone(), "topic", true)];
-            let (gh, d) = fake_gh(&format!("trust{i}"), ABOUT, "[]");
-            for _ in 0..2 {
-                let got = gh.ask(&there, &git(Some("topic")), &heads, true);
-                assert_eq!(got.archived, Answer::Unknown);
-                assert_eq!(got.pull_request, PullRequest::Unknown);
-            }
-            // One offline look at the stored sign-ins.
-            assert_eq!(read(&d, "log"), format!("auth token --hostname {host}\n"));
-            assert!(!read(&d, "env").contains("secret"), "{host}");
-            std::fs::remove_dir_all(&d).unwrap();
-
-            let (gh, d) = fake_gh(&format!("known{i}"), ABOUT, "[]");
-            std::fs::write(d.join("signed-in"), "").unwrap();
+            let (gh, d) = fake_gh(&format!("elsewhere{i}"), ABOUT, "[]");
             let got = gh.ask(&there, &git(Some("topic")), &heads, true);
-            assert_eq!(got.pull_request, PullRequest::None);
-            assert_eq!(read(&d, "log").lines().count(), 3);
-            assert!(!read(&d, "env").contains("secret"), "{host}");
+            assert_eq!(got.archived, Answer::Unknown);
+            assert_eq!(got.pull_request, PullRequest::Unknown);
+            assert!(got.note.unwrap().contains("only github.com"));
+            assert!(gh.about(&there).is_none());
+            // Not even started.
+            assert!(!d.join("log").exists(), "{host}");
             std::fs::remove_dir_all(&d).unwrap();
         }
-        let (gh, d) = fake_gh("trust-github", ABOUT, "[]");
+    }
+
+    #[test]
+    fn enterprise_tokens_are_not_passed_on() {
+        let (gh, d) = fake_gh("tokens", ABOUT, "[]");
         ask(&gh, Some("topic"));
-        assert!(read(&d, "env").contains("secret-GH_TOKEN"));
-        assert!(!read(&d, "env").contains("ENTERPRISE"));
+        let env = std::fs::read_to_string(d.join("env")).unwrap();
+        let mut seen: Vec<&str> = env.lines().collect();
+        seen.dedup();
+        assert_eq!(seen, ["fake-a fake-b  "]);
         std::fs::remove_dir_all(&d).unwrap();
-        for t in TOKENS {
-            std::env::remove_var(t);
-        }
+    }
+
+    /// Runs the test above as if a real token was in the environment of the test run.
+    #[test]
+    fn inherited_tokens_are_not_written_down() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host::tests::enterprise_tokens_are_not_passed_on",
+            ])
+            .envs(FAKE_TOKENS.map(|(name, _)| (name, "inherited")))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
     }
 
     #[test]

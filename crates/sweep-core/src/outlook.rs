@@ -47,6 +47,12 @@ pub enum Reuse {
     Unlikely,
 }
 
+/// Why the measured times and sizes do not speak for all that deleting would remove.
+pub const IS_LINK: &str = "it is a symbolic link, and what it points to was not measured";
+pub const OTHER_FILESYSTEM: &str =
+    "another file system is mounted inside, which was not measured but would be emptied";
+pub const UNREADABLE: &str = "part of it could not be read, so nothing tells when it was last used";
+
 type Decision = (Verdict, String);
 
 fn keep(why: impl Into<String>) -> Decision {
@@ -114,9 +120,15 @@ fn outlook(c: &Candidate, (verdict, why): Decision) -> Outlook {
 }
 
 /// For locations known to the rule packs. `unused_days`: since any file in it was last read,
-/// written or linked; `None` if that could not be told.
-pub fn for_cache(c: &Candidate, reuse: Reuse, unused_days: Option<u64>) -> Outlook {
-    let decision = settled(c).unwrap_or_else(|| match (reuse, unused_days) {
+/// written or linked; `None` if that could not be told. `unmeasured`: why that is not all.
+pub fn for_cache(
+    c: &Candidate,
+    reuse: Reuse,
+    unmeasured: Option<&str>,
+    unused_days: Option<u64>,
+) -> Outlook {
+    let measured = settled(c).or_else(|| unmeasured.map(ask));
+    let decision = measured.unwrap_or_else(|| match (reuse, unused_days) {
         (Reuse::Unlikely, _) => delete("leftovers that are not used again"),
         (_, None) => ask("could not tell when it was last used"),
         (_, Some(d)) if d < STALE_DAYS => keep(format!("last used {}", days(d))),
@@ -131,8 +143,8 @@ pub struct ProjectFacts<'a> {
     pub unused_days: u64,
     /// From this many days on it counts as no longer used.
     pub stale_days: u64,
-    /// Part of it could not be read, and may have been used later than the rest.
-    pub unreadable: bool,
+    /// Why part of it could not be looked at, and may have been used later than the rest.
+    pub unmeasured: Option<&'a str>,
     /// `None` outside git.
     pub git: Option<&'a GitInfo>,
     /// `None` unless the human asked to query the host.
@@ -225,8 +237,8 @@ fn judge_project(f: &ProjectFacts) -> Decision {
     if f.host.is_some_and(|h| h.pull_request == PullRequest::Open) {
         return keep("its pull request is still open");
     }
-    if f.unreadable {
-        return ask("part of it could not be read, so nothing tells when it was last used");
+    if let Some(why) = f.unmeasured {
+        return ask(why);
     }
     if git.has_remote == Some(false) {
         return unclear("the repository has no remote");
@@ -343,9 +355,13 @@ mod tests {
             (Reuse::Unlikely, Some(0), Delete),
             (Reuse::Unlikely, None, Delete),
         ] {
-            let got = for_cache(&c, reuse, unused);
+            let got = for_cache(&c, reuse, None, unused);
             assert_eq!(got.verdict, want, "{reuse:?} {unused:?}");
-            assert_eq!(got, for_cache(&c, reuse, unused));
+            assert_eq!(got, for_cache(&c, reuse, None, unused));
+            for why in [IS_LINK, OTHER_FILESYSTEM, UNREADABLE] {
+                let got = for_cache(&c, reuse, Some(why), unused);
+                assert_eq!((got.verdict, got.why.as_str()), (Ask, why));
+            }
         }
     }
 
@@ -356,7 +372,7 @@ mod tests {
         let facts = ProjectFacts {
             unused_days: 999,
             stale_days: 0,
-            unreadable: false,
+            unmeasured: None,
             git: Some(&git),
             host: Some(&h),
         };
@@ -379,7 +395,10 @@ mod tests {
             (vm, Ask),
             (login, Ask),
         ] {
-            assert_eq!(for_cache(&c, Reuse::Unlikely, Some(999)).verdict, want);
+            assert_eq!(
+                for_cache(&c, Reuse::Unlikely, None, Some(999)).verdict,
+                want
+            );
             assert_eq!(for_project(&c, &facts).verdict, want);
         }
     }
@@ -449,7 +468,7 @@ mod tests {
                 let facts = ProjectFacts {
                     unused_days,
                     stale_days: STALE_DAYS,
-                    unreadable: false,
+                    unmeasured: None,
                     git: *git,
                     host: host.as_ref(),
                 };
@@ -458,7 +477,7 @@ mod tests {
                 assert_eq!(got, for_project(&c, &facts));
                 // What could not be read may have been used since.
                 let facts = ProjectFacts {
-                    unreadable: true,
+                    unmeasured: Some(UNREADABLE),
                     ..facts
                 };
                 assert_ne!(for_project(&c, &facts).verdict, Delete, "case {i}");
@@ -488,7 +507,7 @@ mod tests {
             let facts = ProjectFacts {
                 unused_days,
                 stale_days: STALE_DAYS,
-                unreadable: true,
+                unmeasured: Some(UNREADABLE),
                 git: Some(&merged),
                 host: None,
             };

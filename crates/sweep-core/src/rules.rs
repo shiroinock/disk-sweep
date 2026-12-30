@@ -1,7 +1,7 @@
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
 use crate::outlook::{self, Reuse};
 use crate::platform::{Platform, Running};
-use crate::scan::{days_since, measure};
+use crate::scan::{days_since, is_link, measure};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -243,9 +243,15 @@ pub fn evaluate(
                 outlook: None,
                 home: home.clone(),
             };
-            // What could not be read may be newer than the rest.
-            let unused_days = m.last_used.filter(|_| m.denied.is_none()).map(days_since);
-            c.outlook = Some(outlook::for_cache(&c, rule.reuse, unused_days));
+            let unmeasured = if is_link(path) {
+                Some(outlook::IS_LINK)
+            } else if m.other_filesystem {
+                Some(outlook::OTHER_FILESYSTEM)
+            } else {
+                m.denied.map(|_| outlook::UNREADABLE)
+            };
+            let unused_days = m.last_used.map(days_since);
+            c.outlook = Some(outlook::for_cache(&c, rule.reuse, unmeasured, unused_days));
             c
         })
         .collect();
@@ -273,6 +279,56 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(n, ids.len(), "rule ids must be unique");
+    }
+
+    #[test]
+    fn leftovers_that_were_not_all_measured_are_for_the_human() {
+        use crate::outlook::{Verdict, IS_LINK, OTHER_FILESYSTEM, UNREADABLE};
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("ds-rules-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let cache = home.join("c/x");
+        std::fs::create_dir_all(cache.join("part")).unwrap();
+        std::fs::write(cache.join("f"), "x").unwrap();
+        let rule = r#"
+            [[rule]]
+            id = "left"
+            title = "t"
+            paths = ["~/c/*"]
+            kind = "cache"
+            login_risk = "none"
+            regenerable = true
+            action = "delete-contents"
+            reuse = "unlikely"
+        "#;
+        let rules = parse_rules(rule, "test").unwrap();
+        let outlook = || {
+            let platform = &crate::platform::GenericPlatform;
+            let homes = [home.clone()];
+            let mut eval = evaluate(&rules, &homes, platform, &Running::default());
+            assert_eq!(eval.candidates.len(), 1);
+            let o = eval.candidates.remove(0).outlook.unwrap();
+            (o.verdict, o.why)
+        };
+        let ask = |why: &str| (Verdict::Ask, why.to_string());
+        assert_eq!(outlook().0, Verdict::Delete);
+
+        if !crate::platform::is_root() {
+            let mode = |m| {
+                let m = PermissionsExt::from_mode(m);
+                std::fs::set_permissions(cache.join("part"), m).unwrap()
+            };
+            mode(0o000);
+            assert_eq!(outlook(), ask(UNREADABLE));
+            mode(0o755);
+        }
+        if let Some(_mounted) = crate::scan::tests::Mounted::on(&cache.join("part")) {
+            assert_eq!(outlook(), ask(OTHER_FILESYSTEM));
+        }
+        std::fs::rename(&cache, home.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(home.join("elsewhere"), &cache).unwrap();
+        assert_eq!(outlook(), ask(IS_LINK));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
