@@ -45,6 +45,9 @@ struct CacheFlags {
     /// Ignore an index older than this many hours.
     #[arg(long)]
     max_age_hours: Option<u64>,
+    /// Stop after about this many seconds and print what is known by then.
+    #[arg(long)]
+    max_seconds: Option<u64>,
 }
 
 impl CacheFlags {
@@ -64,6 +67,7 @@ impl CacheFlags {
                 .into(),
             ),
             max_age_hours: self.max_age_hours,
+            max_seconds: self.max_seconds,
         }
     }
 }

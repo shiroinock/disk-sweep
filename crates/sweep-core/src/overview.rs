@@ -2,6 +2,7 @@ use crate::model::{ScanNode, Snapshot, Unmeasured, VolumeInfo};
 use crate::platform::Platform;
 use crate::scan::{scan, ScanOptions};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 /// Whole-volume picture: what was measured, what could not be, and the gap between
 /// the volume's used space and the measured total.
@@ -9,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub struct Overview {
     pub platform: String,
     pub running_as_root: bool,
+    /// Time ran out: sizes marked `incomplete` in `roots` are lower bounds.
+    pub incomplete: bool,
     pub volume: Option<VolumeInfo>,
     pub measured_bytes: u64,
     /// used_bytes - measured_bytes. Large values mean unreadable areas (other users,
@@ -33,15 +36,27 @@ pub fn overview(platform: &dyn Platform, opts: &ScanOptions) -> Overview {
     let measured: u64 = nodes.iter().map(|n| n.bytes).sum();
     let used = volume.as_ref().map(|v| v.used_bytes).unwrap_or(0);
     let unaccounted = used.saturating_sub(measured);
-    let snapshots = platform.snapshots();
+    // Asking for them starts other programs.
+    let out_of_time = opts.deadline.is_some_and(|d| Instant::now() >= d);
+    let snapshots = if out_of_time {
+        Vec::new()
+    } else {
+        platform.snapshots()
+    };
 
     let mut hints = Vec::new();
     let gb = |b: u64| b as f64 / 1e9;
-    if unaccounted > used / 10 {
+    let incomplete = nodes.iter().any(|n| n.incomplete);
+    if incomplete {
+        hints.push("Time ran out, so totals marked `incomplete` are lower bounds. Allow more time, or `scan` one directory.".into());
+    } else if unaccounted > used / 10 {
         hints.push(format!(
             "{:.1} GB of used space was not measured. Check the `unmeasured` list; other users' homes and privacy-protected folders are the usual cause.",
             gb(unaccounted)
         ));
+    }
+    if out_of_time {
+        hints.push("Snapshots were not listed, because time ran out.".into());
     }
     if !crate::platform::is_root()
         && unmeasured
@@ -59,6 +74,7 @@ pub fn overview(platform: &dyn Platform, opts: &ScanOptions) -> Overview {
     Overview {
         platform: platform.name().into(),
         running_as_root: crate::platform::is_root(),
+        incomplete,
         volume,
         measured_bytes: measured,
         unaccounted_bytes: unaccounted,
@@ -66,5 +82,36 @@ pub fn overview(platform: &dyn Platform, opts: &ScanOptions) -> Overview {
         unmeasured,
         snapshots,
         hints,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct NoTime;
+    impl Platform for NoTime {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn data_roots(&self) -> Vec<PathBuf> {
+            vec![std::env::temp_dir()]
+        }
+        fn snapshots(&self) -> Vec<Snapshot> {
+            panic!("no time left for this");
+        }
+    }
+
+    #[test]
+    fn starts_nothing_more_after_the_deadline() {
+        let opts = ScanOptions {
+            cache: crate::scan::CacheMode::Off,
+            deadline: Some(Instant::now()),
+            ..ScanOptions::default()
+        };
+        let o = overview(&NoTime, &opts);
+        assert!(o.incomplete);
+        assert!(o.hints.iter().any(|h| h.contains("Snapshots")));
     }
 }

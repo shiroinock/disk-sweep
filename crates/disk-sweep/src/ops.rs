@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use sweep_core::host::Gh;
 use sweep_core::model::{CandidateStatus, LoginRisk};
 use sweep_core::outlook::{Verdict, STALE_DAYS};
@@ -51,6 +52,8 @@ pub struct ScanArgs {
     /// "use" (default), "refresh" or "off".
     pub cache: Option<String>,
     pub max_age_hours: Option<u64>,
+    /// Return what is known after this long. Default: no limit.
+    pub max_seconds: Option<u64>,
 }
 
 impl ScanArgs {
@@ -69,6 +72,9 @@ impl ScanArgs {
                 .max_age_hours
                 .map(|h| h * 3600)
                 .unwrap_or(d.max_age_secs),
+            deadline: self
+                .max_seconds
+                .and_then(|s| Instant::now().checked_add(Duration::from_secs(s))),
         }
     }
 }
@@ -425,6 +431,10 @@ fn outlook_line(c: &Value) -> String {
 /// Compact text for humans; JSON stays the primary format.
 pub fn render_human(v: &Value) -> String {
     let mut s = String::new();
+    // `overview` says so at the top, `scan` at the root of its tree.
+    if v["incomplete"] == true || v["root"]["incomplete"] == true {
+        s.push_str("INCOMPLETE: time ran out, so the sizes below are lower bounds.\n");
+    }
     if let Some(sum) = v.get("summary") {
         s.push_str(&format!(
             "{}\n",
@@ -559,6 +569,24 @@ pub fn render_human(v: &Value) -> String {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn human_output_says_when_a_scan_was_cut_short() {
+        let d = std::env::temp_dir().join(format!("ds-ops-human-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (max_seconds, marked) in [(Some(0), true), (None, false)] {
+            let args = ScanArgs {
+                path: Some(d.clone()),
+                cache: Some("off".into()),
+                max_seconds,
+                ..Default::default()
+            };
+            let text = render_human(&scan(&platform::GenericPlatform, &args).unwrap());
+            assert_eq!(text.contains("INCOMPLETE"), marked, "{text}");
+        }
+        assert!(render_human(&json!({"incomplete": true})).contains("INCOMPLETE"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     /// A clean and pushed Rust project in `d/code`, used just now.
     fn recent_project(d: &Path) -> PathBuf {

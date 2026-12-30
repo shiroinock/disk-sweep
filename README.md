@@ -74,6 +74,7 @@ The macOS layer is the default `macos` feature; on other platforms a portable im
 ```sh
 disk-sweep overview --depth 1 --human     # where is the space, and what couldn't be measured?
 disk-sweep scan ~/Library --depth 2       # size tree + largest files (indexed)
+disk-sweep overview --max-seconds 60      # stop there; totals marked `incomplete` are lower bounds and not indexed
 disk-sweep candidates --human             # known caches, build outputs, VM images, protected profiles
 disk-sweep projects ~/code --min-idle-days 30   # node_modules / target / .venv in idle projects
 disk-sweep projects ~/code --merged-only        # only worktrees whose branch is already merged

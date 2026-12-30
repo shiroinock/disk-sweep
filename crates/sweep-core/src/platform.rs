@@ -2,6 +2,7 @@ use crate::model::{DenyReason, Snapshot, VolumeInfo};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 /// Running apps and processes, matched against `blocked_by_apps` / `blocked_by_process` in rules.
 #[derive(Debug, Default, Clone)]
@@ -44,8 +45,10 @@ pub struct Changes {
 pub trait ChangeJournal: Send + Sync {
     /// Opaque position to store with an index.
     fn token(&self, root: &Path) -> Option<String>;
-    /// Changes under `root` since `token`, or None if the history is unavailable.
-    fn changes_since(&self, root: &Path, token: &str) -> Option<Changes>;
+    /// Changes under `root` since `token`, or None if the history is unavailable, also if it
+    /// cannot be had before `deadline`.
+    fn changes_since(&self, root: &Path, token: &str, deadline: Option<Instant>)
+        -> Option<Changes>;
 }
 
 /// Per-OS hooks. `GenericPlatform` is the portable default; macOS lives in the `sweep-macos` crate.
