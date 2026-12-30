@@ -2,12 +2,12 @@
 //! a marker file identifies the project type, which names the directories that are
 //! safe to delete because the build regenerates them.
 
-use crate::git::{self, GitInfo, MergeState};
+use crate::git::{self, GitFiles, GitInfo, MergeState};
 use crate::host::{Gh, HostInfo};
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
 use crate::outlook::{self, Outlook, ProjectFacts};
 use crate::platform::running_executables;
-use crate::scan::{days_since, measure, measure_since, Links};
+use crate::scan::{days_since, measure, measure_since, Links, Removals};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -108,12 +108,21 @@ pub struct ProjectArtifact {
     /// The time behind `artifact_unused_days`.
     #[serde(skip)]
     pub last_used: Option<i64>,
+    /// When any directory in the artifact last changed, in nanoseconds. Not a sign of use.
+    #[serde(skip)]
+    pub dirs_modified_ns: Option<i64>,
     /// Part of the artifact or of the project could not be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
     /// Another file system is mounted inside the artifact. `apply` never deletes that.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub other_filesystem: bool,
+    /// There is a git repository inside the artifact. `apply` never deletes that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repository_inside: bool,
+    /// What the checkout knows about files in the artifact. Filled in by [`judge`].
+    #[serde(skip)]
+    pub git_files: Option<GitFiles>,
     /// State of the checkout. Filled in by [`judge`]; `None` outside git.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<GitInfo>,
@@ -311,7 +320,7 @@ fn describe(
     t: &ProjectType,
     artifact: &Path,
     home: &Path,
-    before: Option<&Links>,
+    before: Option<&Removals>,
 ) -> (ProjectArtifact, Links) {
     let m = measure_since(artifact, before);
     let idle_days = days_since(newest_mtime(project, t.artifacts));
@@ -339,8 +348,11 @@ fn describe(
         idle_days,
         artifact_unused_days: m.last_used.map(days_since),
         last_used: m.last_used,
+        dirs_modified_ns: m.dirs_modified_ns,
         unreadable: m.denied.is_some() || std::fs::read_dir(project).is_err(),
         other_filesystem: m.other_filesystem,
+        repository_inside: m.repository,
+        git_files: None,
         git: None,
         host: None,
     };
@@ -392,25 +404,29 @@ fn judge_with(
             (r, (git, said))
         })
         .collect();
-    for (a, r) in v.iter_mut().zip(&roots) {
+    v.par_iter_mut().zip(&roots).for_each(|(a, r)| {
         if let Some((git, said)) = r.as_ref().and_then(|r| info.get(r)) {
             let tracked = git::is_tracked(&a.project);
             a.git = Some(seen_from_project(git.clone(), tracked));
             a.host = said.clone().filter(|_| tracked);
+            a.git_files = git::files_in(&a.candidate.path);
         }
         let facts = ProjectFacts {
             unused_days: a.idle_days.min(a.artifact_unused_days.unwrap_or(u64::MAX)),
             stale_days,
             unmeasured: if a.other_filesystem {
                 Some(outlook::OTHER_FILESYSTEM)
+            } else if a.repository_inside {
+                Some(outlook::REPOSITORY)
             } else {
                 a.unreadable.then_some(outlook::UNREADABLE)
             },
             git: a.git.as_ref(),
+            git_files: a.git_files.as_ref().map(GitFiles::any),
             host: a.host.as_ref(),
         };
         a.candidate.outlook = Some(outlook::for_project(&a.candidate, &facts));
-    }
+    });
 }
 
 /// What an artifact was judged on when it went into a plan, to compare with when applying.
@@ -419,6 +435,11 @@ pub struct Basis {
     pub stale_days: u64,
     /// When any file in it was last read, written or linked.
     pub last_used: Option<i64>,
+    /// When any directory in it last changed, in nanoseconds.
+    #[serde(default)]
+    pub dirs_modified_ns: Option<i64>,
+    #[serde(default)]
+    pub git_files: Option<GitFiles>,
     pub git: Option<GitInfo>,
     pub host: Option<HostInfo>,
 }
@@ -428,6 +449,8 @@ impl Basis {
         Self {
             stale_days,
             last_used: a.last_used,
+            dirs_modified_ns: a.dirs_modified_ns,
+            git_files: a.git_files.clone(),
             git: a.git.clone(),
             host: a.host.clone(),
         }
@@ -531,7 +554,7 @@ pub fn revalidate(
     path: &Path,
     rule_id: &str,
     basis: Option<&Basis>,
-    before: Option<&Links>,
+    before: Option<&Removals>,
 ) -> Option<(ProjectArtifact, Links)> {
     let project = path.parent()?;
     let name = path.file_name()?.to_string_lossy().into_owned();

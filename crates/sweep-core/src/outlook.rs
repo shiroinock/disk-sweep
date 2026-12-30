@@ -4,7 +4,7 @@
 //! An outlook never makes anything removable. `Delete` is only for what is positively known
 //! to be finished or unused; whatever cannot be told is `Ask`.
 
-use crate::git::{GitInfo, MergeState};
+use crate::git::{GitFiles, GitInfo, MergeState};
 use crate::host::{Answer, HostInfo, PullRequest};
 use crate::model::{Candidate, CandidateStatus, Kind, LoginRisk};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,9 @@ pub enum Reuse {
 pub const IS_LINK: &str = "it is a symbolic link, and what it points to was not measured";
 pub const OTHER_FILESYSTEM: &str =
     "another file system is mounted inside, which was not measured but would be emptied";
+pub const REPOSITORY: &str =
+    "there is a git repository inside, which may hold work that exists nowhere else";
+pub const GIT_FILES: &str = "files inside are tracked by git, or neither tracked nor ignored";
 pub const UNREADABLE: &str = "part of it could not be read, so nothing tells when it was last used";
 
 type Decision = (Verdict, String);
@@ -147,6 +150,8 @@ pub struct ProjectFacts<'a> {
     pub unmeasured: Option<&'a str>,
     /// `None` outside git.
     pub git: Option<&'a GitInfo>,
+    /// Whether git tracks or would report files inside; `None` if it could not tell.
+    pub git_files: Option<bool>,
     /// `None` unless the human asked to query the host.
     pub host: Option<&'a HostInfo>,
 }
@@ -174,7 +179,8 @@ pub fn finished_commit<'a>(git: &'a GitInfo, host: Option<&HostInfo>) -> Option<
 }
 
 /// Why something the human did not name is no longer to be deleted, although it was when the
-/// plan was made. `used_since`: its files were read, written or linked after that.
+/// plan was made. `used_since`: its files were read, written or linked after that,
+/// or its folders changed.
 pub fn no_longer_delete(now: Option<&Outlook>, used_since: bool) -> Option<String> {
     let Some(now) = now else {
         return Some("could not tell whether it is still to be deleted".into());
@@ -183,7 +189,8 @@ pub fn no_longer_delete(now: Option<&Outlook>, used_since: bool) -> Option<Strin
         Verdict::Keep => Some(format!("now to be kept: {}", now.why)),
         Verdict::Ask => Some(format!("now for the human to decide: {}", now.why)),
         // Finished work counts as `Delete` however recent, but only as it was then.
-        Verdict::Delete => used_since.then(|| "was used after the plan was made".into()),
+        Verdict::Delete => used_since
+            .then(|| "was used after the plan was made, or something was moved into it".into()),
     }
 }
 
@@ -204,6 +211,20 @@ pub fn new_work(then: Option<&GitInfo>, now: Option<&GitInfo>) -> Option<&'stati
     }
     let lost = |f: fn(&GitInfo) -> Option<bool>| was(f).is_some() && f(now).is_none();
     (lost(|g| g.uncommitted) || lost(|g| g.unpushed)).then_some(UNKNOWN)
+}
+
+/// Why something the human named is to be left alone after all: what git sees inside is not
+/// what it saw when the plan was made. Without a record nothing may be there.
+pub fn new_files(then: Option<&GitFiles>, now: Option<&GitFiles>) -> Option<&'static str> {
+    match (then, now) {
+        (Some(then), Some(now)) if then == now => None,
+        (None, Some(now)) if !now.any() => None,
+        (None, None) => None,
+        (Some(_), None) => Some("git can no longer tell which files inside are not build output"),
+        (_, Some(_)) => {
+            Some("files inside that git tracks or does not ignore changed after the plan was made")
+        }
+    }
 }
 
 /// Whether what the host said about `then` still holds for `now`: it was about one commit
@@ -240,10 +261,17 @@ fn judge_project(f: &ProjectFacts) -> Decision {
     if let Some(why) = f.unmeasured {
         return ask(why);
     }
+    if f.git_files == Some(true) {
+        return ask(GIT_FILES);
+    }
     if git.has_remote == Some(false) {
         return unclear("the repository has no remote");
     }
-    if git.has_remote.is_none() || git.uncommitted.is_none() || git.unpushed.is_none() {
+    if git.has_remote.is_none()
+        || git.uncommitted.is_none()
+        || git.unpushed.is_none()
+        || f.git_files.is_none()
+    {
         return unclear("git cannot tell whether there is unfinished work");
     }
     // Commits brought in by a merge commit are proof enough without the host.
@@ -374,6 +402,7 @@ mod tests {
             stale_days: 0,
             unmeasured: None,
             git: Some(&git),
+            git_files: Some(false),
             host: Some(&h),
         };
         let mut running = cand(Kind::BuildArtifact);
@@ -470,17 +499,23 @@ mod tests {
                     stale_days: STALE_DAYS,
                     unmeasured: None,
                     git: *git,
+                    git_files: Some(false),
                     host: host.as_ref(),
                 };
                 let got = for_project(&c, &facts);
                 assert_eq!(got.verdict, *want, "case {i}, {unused_days} days: {got:?}");
                 assert_eq!(got, for_project(&c, &facts));
                 // What could not be read may have been used since.
-                let facts = ProjectFacts {
+                let unread = ProjectFacts {
                     unmeasured: Some(UNREADABLE),
                     ..facts
                 };
-                assert_ne!(for_project(&c, &facts).verdict, Delete, "case {i}");
+                assert_ne!(for_project(&c, &unread).verdict, Delete, "case {i}");
+                // So may what is not build output, or cannot be told from it.
+                for git_files in [Some(true), None] {
+                    let facts = ProjectFacts { git_files, ..facts };
+                    assert_ne!(for_project(&c, &facts).verdict, Delete, "case {i}");
+                }
             }
         }
     }
@@ -509,6 +544,7 @@ mod tests {
                 stale_days: STALE_DAYS,
                 unmeasured: Some(UNREADABLE),
                 git: Some(&merged),
+                git_files: Some(false),
                 host: None,
             };
             assert_eq!(for_project(&c, &facts).verdict, Ask);
