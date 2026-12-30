@@ -8,10 +8,34 @@ use serde_json::Value;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use sweep_core::guard::Os;
-use sweep_core::model::VolumeInfo;
+use sweep_core::guard::{classify, Os};
+use sweep_core::model::{DenyReason, VolumeInfo};
 use sweep_core::plan::Selection;
 use sweep_core::platform::{Platform, Running};
+
+/// Variables of the machine, such as `XDG_CONFIG_HOME` or `GIT_CONFIG_GLOBAL`, decide where
+/// disk-sweep and git look. So each test runs again in a process with an empty environment,
+/// where it may also set some. Returns whether this is that process.
+fn isolated(test: &str) -> bool {
+    const MARK: &str = "DS_TEST_ISOLATED";
+    if std::env::var_os(MARK).is_some() {
+        return true;
+    }
+    let keep = ["PATH", "TMPDIR"];
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([&format!("protected_tests::{test}"), "--exact"])
+        .env_clear()
+        .envs(keep.iter().filter_map(|k| Some((k, std::env::var_os(k)?))))
+        .env("HOME", "/nonexistent")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(MARK, "1")
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].map(|o| String::from_utf8_lossy(&o).into_owned());
+    assert!(out.status.success(), "{}", text.concat());
+    assert!(text[0].contains("1 passed"), "{}", text[0]);
+    false
+}
 
 struct FakeMac {
     home: PathBuf,
@@ -145,13 +169,12 @@ fn git(dir: &Path, args: &str) {
 
 impl Fake {
     fn new(tag: &str) -> Self {
-        // It names a folder outside the made-up home.
-        static ENV: std::sync::Once = std::sync::Once::new();
-        ENV.call_once(|| std::env::remove_var("XDG_CONFIG_HOME"));
-        let dir = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("ds-protected-{tag}-{}", std::process::id()));
+        let mut dir = std::env::temp_dir().canonicalize().unwrap();
+        // The rules of macOS also hold for where the tests put their files.
+        if classify(&dir, Path::new("/Users/me"), Os::MacOs).is_some() {
+            dir = "/tmp".into();
+        }
+        dir.push(format!("ds-protected-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("home");
         let mut dirs = Vec::new();
@@ -180,8 +203,6 @@ impl Fake {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, vec![1u8; size]).unwrap();
         }
-        // Untracked folders in a checkout, which `git status` would open.
-        git(&home.join("code/app"), "init -q -b topic");
         // A worktree whose repository is in a protected folder.
         let main = home.join("Documents/main");
         std::fs::create_dir_all(&main).unwrap();
@@ -305,6 +326,9 @@ fn assert_reported(v: &Value, expected: &[PathBuf]) {
 
 #[test]
 fn overview_and_scan() {
+    if !isolated("overview_and_scan") {
+        return;
+    }
     let f = Fake::new("scan");
     let all: Vec<PathBuf> = PROTECTED.iter().map(|p| f.home(p)).collect();
     let args = |include_protected| ops::ScanArgs {
@@ -363,6 +387,9 @@ fn overview_and_scan() {
 
 #[test]
 fn the_index_does_not_mix_scans() {
+    if !isolated("the_index_does_not_mix_scans") {
+        return;
+    }
     let f = Fake::new("index");
     // The only test here that writes an index; the real place may not even be writable.
     std::env::set_var("DISK_SWEEP_CACHE_DIR", f.dir.join("index"));
@@ -383,6 +410,12 @@ fn the_index_does_not_mix_scans() {
         };
         ops::scan(&f.mac, &args).unwrap()
     };
+    // A link such as `~/Movies` on another disk is no folder, so the index knows only its parent.
+    let calendars = f.home("Library/Calendars");
+    std::fs::remove_dir_all(&calendars).unwrap();
+    symlink("/Volumes/USB/Calendars", &calendars).unwrap();
+    #[cfg(target_os = "linux")]
+    f.alarm.opened();
     let more = scan(true);
     f.assert_touched("with everything");
     let mut totals = Vec::new();
@@ -391,7 +424,8 @@ fn the_index_does_not_mix_scans() {
         let v = scan(false);
         assert_eq!(v["cache"]["strategy"], strategy);
         f.assert_untouched(strategy);
-        assert_reported(&v, &[f.home("Library/Mail")]);
+        assert_reported(&v, &[f.home("Library/Mail"), calendars.clone()]);
+        assert_eq!(v["summary"]["at_least"], true);
         totals.push(v["root"]["bytes"].as_u64().unwrap());
     }
     assert_eq!(totals[0], totals[1]);
@@ -400,6 +434,9 @@ fn the_index_does_not_mix_scans() {
 
 #[test]
 fn candidates_and_custom_rules() {
+    if !isolated("candidates_and_custom_rules") {
+        return;
+    }
     let f = Fake::new("rules");
     let docker = f.home("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw");
     let rules = f.dir.join("rules");
@@ -451,15 +488,37 @@ fn candidates_and_custom_rules() {
 
 #[test]
 fn projects_and_git() {
+    if !isolated("projects_and_git") {
+        return;
+    }
     let f = Fake::new("projects");
+    // A checkout whose repository is elsewhere.
+    let linked = f.home("code/linked");
+    std::fs::create_dir_all(linked.join("target")).unwrap();
+    std::fs::write(linked.join("Cargo.toml"), "").unwrap();
+    symlink(f.home("Documents/main/.git"), linked.join(".git")).unwrap();
+    // Markers in a protected location, below a link and below a folder.
+    let settings = f.home("Documents/Settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("ProjectVersion.txt"), "").unwrap();
+    std::fs::create_dir_all(f.home("code/unity/Temp")).unwrap();
+    symlink(&settings, f.home("code/unity/ProjectSettings")).unwrap();
+    std::fs::create_dir_all(f.home("Documents/target")).unwrap();
+    std::fs::write(f.home("Documents/Cargo.toml"), "").unwrap();
+    #[cfg(target_os = "linux")]
+    f.alarm.opened();
     let v = f.projects(None, false).unwrap();
     f.assert_untouched("projects");
     assert_reported(&v, &[f.home("Desktop"), f.home("Documents")]);
     let found = v["artifacts"].as_array().unwrap();
     let paths: Vec<&str> = found.iter().map(|a| a["path"].as_str().unwrap()).collect();
     assert!(paths.contains(&f.home("code/plain/target").to_str().unwrap()));
+    for p in ["code/unity/Temp", "Documents/target"] {
+        let p = f.home(p);
+        assert!(!paths.contains(&p.to_str().unwrap()), "{p:?} in {paths:?}");
+    }
     // git could not be asked about these two, so nobody advises to delete them.
-    for p in ["code/app/target", "code/wt/target"] {
+    for p in ["code/linked/target", "code/wt/target"] {
         let a = found
             .iter()
             .find(|a| a["path"] == f.home(p).to_str().unwrap());
@@ -474,6 +533,9 @@ fn projects_and_git() {
 
 #[test]
 fn git_settings_that_lead_to_protected_locations() {
+    if !isolated("git_settings_that_lead_to_protected_locations") {
+        return;
+    }
     let f = Fake::new("gitconfig");
     let project = f.home("code/plain");
     let state = || {
@@ -489,6 +551,10 @@ fn git_settings_that_lead_to_protected_locations() {
     let original = std::fs::read_to_string(&config).unwrap();
     for more in [
         "[include]\n\tpath = ~/Documents/gitconfig\n",
+        "[include]\n\tpath = ~/Docu\\\nments/gitconfig\n",
+        "[includeIf \"gitdir:~/code/\"]\n\tpath = ~/Documents/gitconfig\n",
+        "[includeIf \"onbranch:main\"]\n\tpath = ~/Documents/gitconfig\n",
+        "[mailmap]\n\tfile = ~/Documents/mailmap\n",
         "[include] path = \"../../../Documents/gitconfig\"\n",
         "[core]\n\texcludesFile = ~/Desktop/ignore\n",
         "[core]\n\tworktree = ../../../Documents/app\n",
@@ -496,7 +562,16 @@ fn git_settings_that_lead_to_protected_locations() {
         std::fs::write(&config, format!("{original}{more}")).unwrap();
         assert_eq!(state(), Value::Null, "{more}");
     }
+    // Settings for other work do not matter here.
+    let for_work = "[includeIf \"gitdir:~/Documents/work/\"]\n\tpath = ~/Documents/gitconfig\n";
+    std::fs::write(&config, format!("{original}{for_work}")).unwrap();
+    assert_eq!(state(), false);
     std::fs::write(&config, &original).unwrap();
+    let pack = project.join(".git/objects/pack");
+    std::fs::remove_dir(&pack).unwrap();
+    symlink(f.home("Documents/main/.git/objects/pack"), &pack).unwrap();
+    assert_eq!(state(), Value::Null);
+    std::fs::remove_file(&pack).unwrap();
     let alternates = project.join(".git/objects/info/alternates");
     std::fs::write(
         &alternates,
@@ -505,12 +580,210 @@ fn git_settings_that_lead_to_protected_locations() {
     .unwrap();
     assert_eq!(state(), Value::Null);
     std::fs::remove_file(alternates).unwrap();
-    symlink(f.home("Documents/gitconfig"), f.home(".gitconfig")).unwrap();
+    // The settings of the user also count where there is no checkout.
+    let user = f.home(".gitconfig");
+    // A repository without a checkout around a project, with settings of its own.
+    let bare = f.home("code/bare");
+    std::fs::create_dir_all(bare.join("app/target")).unwrap();
+    git(&bare, "init -q --bare");
+    std::fs::write(bare.join("app/Cargo.toml"), "").unwrap();
+    let config = "[include]\n\tpath = ~/Documents/main/.git/config\n";
+    std::fs::write(bare.join("config"), config).unwrap();
+    f.projects(Some(bare), false).unwrap();
+    f.assert_untouched("a repository without a checkout");
+    let everywhere = || {
+        f.projects(None, false).unwrap();
+        f.assert_untouched("git without a checkout");
+    };
+    for file in [user.clone(), f.home(".config/git/config")] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, for_work).unwrap();
+        assert_eq!(state(), false);
+        std::fs::write(&file, "[include]\n\tpath = ~/Documents/main/.git/config\n").unwrap();
+        assert_eq!(state(), Value::Null);
+        everywhere();
+        std::fs::remove_file(&file).unwrap();
+    }
+    symlink(f.home("Documents/gitconfig"), &user).unwrap();
     assert_eq!(state(), Value::Null);
+    std::fs::remove_file(&user).unwrap();
+}
+
+#[test]
+fn variables_that_lead_git_to_protected_locations() {
+    if !isolated("variables_that_lead_git_to_protected_locations") {
+        return;
+    }
+    let f = Fake::new("gitenv");
+    let project = f.home("code/plain");
+    git(&project, "init -q -b topic");
+    git(&project, "add Cargo.toml");
+    let ours = f.home("gitconfig");
+    std::fs::write(&ours, "[remote \"x\"]\n\turl = https://h.example/o/r\n").unwrap();
+    let theirs = f.home("Documents/main/.git/config");
+    let objects = f.home("Documents/main/.git/objects");
+    let log = f.home("Documents/app/f");
+    let ours = ours.to_str().unwrap();
+    let theirs = theirs.to_str().unwrap();
+    let include = format!("'include.path={theirs}'");
+    // Whether git sees a remote; `Null` if it was not asked.
+    let (seen, unseen, not_asked) = (Value::Bool(true), Value::Bool(false), Value::Null);
+    for (name, value, expected) in [
+        ("GIT_CONFIG_GLOBAL", ours, &seen),
+        ("GIT_CONFIG_GLOBAL", theirs, &not_asked),
+        ("GIT_CONFIG_PARAMETERS", &include, &not_asked),
+        (
+            "XDG_CONFIG_HOME",
+            f.home("Documents").to_str().unwrap(),
+            &not_asked,
+        ),
+        // Not passed on; where git would then fail, it is not asked.
+        ("GIT_CONFIG", theirs, &unseen),
+        (
+            "GIT_DIR",
+            f.home("Documents/main/.git").to_str().unwrap(),
+            &unseen,
+        ),
+        (
+            "GIT_WORK_TREE",
+            f.home("Documents/app").to_str().unwrap(),
+            &unseen,
+        ),
+        (
+            "GIT_COMMON_DIR",
+            f.home("Documents/main/.git").to_str().unwrap(),
+            &unseen,
+        ),
+        (
+            "GIT_OBJECT_DIRECTORY",
+            objects.to_str().unwrap(),
+            &not_asked,
+        ),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            objects.to_str().unwrap(),
+            &not_asked,
+        ),
+        ("GIT_TRACE", log.to_str().unwrap(), &unseen),
+    ] {
+        std::env::set_var(name, value);
+        let v = f.projects(Some(project.clone()), false).unwrap();
+        std::env::remove_var(name);
+        f.assert_untouched(name);
+        assert_eq!(
+            &v["artifacts"][0]["git"]["has_remote"], expected,
+            "{name}={value}"
+        );
+    }
+    for (no_system, file, expected) in [
+        ("1", theirs, &unseen),
+        ("0", theirs, &not_asked),
+        ("0", ours, &seen),
+    ] {
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", no_system);
+        std::env::set_var("GIT_CONFIG_SYSTEM", file);
+        let v = f.projects(Some(project.clone()), false).unwrap();
+        f.assert_untouched("GIT_CONFIG_SYSTEM");
+        assert_eq!(&v["artifacts"][0]["git"]["has_remote"], expected, "{file}");
+    }
+}
+
+#[test]
+fn work_that_git_cannot_show_is_not_deleted() {
+    if !isolated("work_that_git_cannot_show_is_not_deleted") {
+        return;
+    }
+    let f = Fake::new("unknown");
+    let target = f.home("code/wt/target");
+    let v = f
+        .plan(|a| {
+            a.selection.paths = vec![target.clone()];
+            a.project_roots = vec![f.home("code")];
+        })
+        .unwrap();
+    f.assert_untouched("plan");
+    assert_eq!(v["items"], 1, "{v}");
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    // Only then can git be asked.
+    assert!(text(&v["apply_command"]).ends_with(" --include-protected"));
+    assert!(text(&v["next_step"]).contains("permission dialogs"));
+    let file = f.dir.join("plan.json");
+    assert!(ops::apply_command(&f.mac, &file, false).ends_with(" --include-protected"));
+    f.assert_untouched("apply_command");
+    // As after a change by someone who did not look.
+    std::fs::write(f.home("code/wt/new.rs"), "").unwrap();
+    for include_protected in [false, true] {
+        let v = ops::apply(&f.mac, &file, false, &f.target(include_protected)).unwrap();
+        assert_eq!(v["removed"].as_array().unwrap().len(), 0, "{v}");
+        let why = text(&v["skipped"][0]["reason"]);
+        let expected = ["git was not asked", "untracked files"][usize::from(include_protected)];
+        assert!(why.contains(expected), "{why}");
+        if !include_protected {
+            f.assert_untouched("apply");
+        }
+    }
+    assert!(target.exists());
+}
+
+#[test]
+fn commands_have_the_flag_where_they_need_it() {
+    if !isolated("commands_have_the_flag_where_they_need_it") {
+        return;
+    }
+    let f = Fake::new("flag");
+    std::fs::create_dir_all(f.home("code/plain/target/X.photoslibrary")).unwrap();
+    std::fs::create_dir_all(f.home("code/other/target")).unwrap();
+    std::fs::write(f.home("code/other/Cargo.toml"), "").unwrap();
+    let plan_file = f.dir.join("plan.json");
+    for (root, path, out, needed) in [
+        ("code/other", "code/other/target", plan_file.clone(), false),
+        ("code/plain", "code/plain/target", plan_file.clone(), true),
+        ("code/docs", "code/docs/app/target", plan_file.clone(), true),
+        ("code/wt", "code/wt/target", plan_file.clone(), true),
+        (
+            "code/other",
+            "code/other/target",
+            f.home("Desktop/p.json"),
+            true,
+        ),
+    ] {
+        let v = f
+            .plan(|a| {
+                a.target.include_protected = true;
+                a.selection.paths = vec![f.home(path)];
+                a.project_roots = vec![f.home(root)];
+                a.out = Some(out.clone());
+            })
+            .unwrap();
+        assert_eq!(v["items"], 1, "{v}");
+        for command in [
+            v["apply_command"].as_str().unwrap(),
+            &ops::apply_command(&f.mac, &out, false),
+        ] {
+            let has = command.ends_with(" --include-protected");
+            assert_eq!(has, needed, "{path}: {command}");
+        }
+    }
+    for (path, needed) in [
+        (PathBuf::from("/Users/someone"), true),
+        (f.home("Library/Caches/x"), false),
+    ] {
+        let (_, command) = f.mac.deny_hint(&path, DenyReason::Permission);
+        let command = command.unwrap();
+        assert!(command.starts_with("sudo disk-sweep scan "), "{command}");
+        assert_eq!(
+            command.contains(" --include-protected"),
+            needed,
+            "{command}"
+        );
+    }
 }
 
 #[test]
 fn plan_and_apply() {
+    if !isolated("plan_and_apply") {
+        return;
+    }
     let f = Fake::new("plan");
     let docker = "docker-desktop-disk".to_string();
     let v = f
@@ -583,6 +856,9 @@ fn plan_and_apply() {
 
 #[test]
 fn nothing_is_deleted_around_protected_locations() {
+    if !isolated("nothing_is_deleted_around_protected_locations") {
+        return;
+    }
     let f = Fake::new("inside");
     let inside = f.home("code/plain/target/X.photoslibrary");
     std::fs::create_dir_all(&inside).unwrap();
@@ -596,6 +872,10 @@ fn nothing_is_deleted_around_protected_locations() {
         .unwrap()
     };
     assert_eq!(plan(false)["items"], 0);
+    let v = f.projects(Some(f.home("code/plain")), false).unwrap();
+    assert_eq!(v["artifacts"][0]["status"]["state"], "unreadable", "{v}");
+    assert_eq!(v["summary"]["blocked_by_running_apps"], "0 B", "{v}");
+    assert_eq!(v["summary"]["count"], 0, "{v}");
     assert_eq!(plan(true)["items"], 1);
     let file = f.dir.join("plan.json");
     let v = ops::apply(&f.mac, &file, false, &f.target(false)).unwrap();
@@ -605,6 +885,9 @@ fn nothing_is_deleted_around_protected_locations() {
 
 #[test]
 fn doctor_and_setup() {
+    if !isolated("doctor_and_setup") {
+        return;
+    }
     use setup::Agent::{ClaudeDesktop, Cursor};
     let f = Fake::new("doctor");
     let v = setup::doctor_for(&f.mac, false, vec![ClaudeDesktop, Cursor]).unwrap();
@@ -640,4 +923,63 @@ fn doctor_and_setup() {
     let v = setup::doctor_for(&f.mac, true, vec![ClaudeDesktop]).unwrap();
     f.assert_touched("doctor --include-protected");
     assert_eq!(v["full_disk_access"], true);
+}
+
+#[test]
+fn programs_of_agents_and_the_binary_on_path() {
+    if !isolated("programs_of_agents_and_the_binary_on_path") {
+        return;
+    }
+    use setup::Agent::{ClaudeCode, Codex};
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fake::new("agents");
+    let bin = f.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ran = f.dir.join("ran");
+    for name in ["claude", "codex"] {
+        let script = format!("#!/bin/sh\necho {name} >> '{}'\n", ran.display());
+        std::fs::write(bin.join(name), script).unwrap();
+        std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var("PATH").unwrap();
+    std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+    let doctor = || {
+        let v = setup::doctor_for(&f.mac, false, vec![ClaudeCode, Codex]).unwrap();
+        f.assert_untouched("doctor");
+        let steps = v["integrations"].as_array().unwrap().clone();
+        let mcp: Vec<Value> = steps.into_iter().filter(|s| s["kind"] == "mcp").collect();
+        (v, mcp)
+    };
+    // One is a link itself, the other has a settings file that is.
+    symlink(f.home("Documents"), f.home(".codex")).unwrap();
+    std::fs::create_dir_all(f.home(".claude")).unwrap();
+    let settings = f.home(".claude/settings.json");
+    symlink(f.home("Documents/settings.json"), &settings).unwrap();
+    let (_, mcp) = doctor();
+    assert_eq!(mcp.len(), 2);
+    for step in mcp {
+        assert_eq!(step["state"], "not-checked", "{step}");
+        assert_eq!(step["action"], "none", "{step}");
+        assert!(step["note"].as_str().unwrap().contains("not touched"));
+    }
+    assert!(!ran.exists());
+    for link in [settings, f.home(".codex")] {
+        std::fs::remove_file(link).unwrap();
+    }
+    let (v, mcp) = doctor();
+    assert!(mcp.iter().all(|s| s["state"] == "current"), "{mcp:?}");
+    assert!(ran.exists());
+    assert_eq!(v["on_path_checked"], true, "{v}");
+
+    let hidden = f.home("Documents/disk-sweep");
+    std::fs::write(&hidden, "").unwrap();
+    symlink(&hidden, bin.join("disk-sweep")).unwrap();
+    #[cfg(target_os = "linux")]
+    f.alarm.opened();
+    let (v, _) = doctor();
+    assert_eq!(v["on_path"], bin.join("disk-sweep").to_str().unwrap());
+    assert_eq!(v["on_path_checked"], false);
+    let next = v["next_steps"].to_string();
+    assert!(next.contains("was not checked"), "{next}");
+    assert!(!next.contains("not this binary"), "{next}");
 }

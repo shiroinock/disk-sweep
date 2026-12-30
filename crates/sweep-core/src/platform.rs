@@ -1,4 +1,4 @@
-use crate::guard::Os;
+use crate::guard::{classify, Os, INCLUDE_FLAG};
 use crate::model::{DenyReason, Snapshot, VolumeInfo};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -95,14 +95,24 @@ pub trait Platform: Send + Sync {
         list_dirs(Path::new("/home"))
     }
 
+    /// What a command that names `path` needs in addition, with a space before it.
+    fn include_flag(&self, path: &Path) -> &'static str {
+        if classify(path, &self.home(), self.os()).is_some() {
+            INCLUDE_FLAG
+        } else {
+            ""
+        }
+    }
+
     /// Explanation for an unreadable path, plus a command the human can run themselves.
     fn deny_hint(&self, path: &Path, reason: DenyReason) -> (String, Option<String>) {
         match reason {
             DenyReason::Permission => (
                 "Blocked by Unix permissions. A human can measure it with sudo.".into(),
                 Some(format!(
-                    "sudo disk-sweep scan {} --depth 2 > disk-sweep-scan.json",
-                    shell_quote(path)
+                    "sudo disk-sweep scan {} --depth 2{} > disk-sweep-scan.json",
+                    shell_quote(path),
+                    self.include_flag(path)
                 )),
             ),
             DenyReason::Privacy => ("Blocked by OS privacy protection.".into(), None),

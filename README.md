@@ -129,7 +129,8 @@ The full list, with the reasons, is in [`guard.rs`](crates/sweep-core/src/guard.
 - What was left out is in `not_measured` (`count` and `places`), and `--human` prints it. Totals are then lower bounds (`summary.at_least`).
 - `scan ~/Documents`, or any other command given such a location, refuses and says why.
 - Rules for such locations, such as Docker Desktop's disk image, are listed there as well instead of among the candidates. Whether there is anything is not known. `apply` skips them, also if the plan was made with them, and never deletes a folder that contains one.
-- git is not asked about a checkout if it could open such a location, for instance because the repository of a worktree is in `~/Documents`. Its state is then `unknown`.
+- git is not asked about a checkout if its repository or its settings lead to such a location, for instance because the repository of a worktree is in `~/Documents`. Its state is then `unknown`, and `apply` leaves its build output alone, also what you named with `--path`.
+- If applying a plan needs `--include-protected`, `apply_command` has it.
 
 If you do want them measured, add `--include-protected` (MCP: `include_protected`, which agents are told to set only when you explicitly ask). Expect dialogs, and remember who gets the permission. macOS 27 refuses some of these without asking. Other systems have no such locations, and nothing changes there.
 

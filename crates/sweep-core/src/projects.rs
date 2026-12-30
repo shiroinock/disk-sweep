@@ -171,10 +171,11 @@ fn newest_mtime(scope: &Scope, project: &Path, artifacts: &[&str]) -> i64 {
     newest
 }
 
-fn detect(guard: &Guard, dir: &Path) -> Vec<&'static ProjectType> {
+/// `dir`: reached from `scope` without following links.
+fn detect(scope: &Scope, dir: &Path) -> Vec<&'static ProjectType> {
     PROJECT_TYPES
         .iter()
-        .filter(|t| t.markers.iter().any(|m| guard.exists(&dir.join(m))))
+        .filter(|t| t.markers.iter().any(|m| scope.exists(dir, m)))
         .collect()
 }
 
@@ -185,7 +186,12 @@ fn collect(
     max_depth: usize,
     out: &mut Vec<(PathBuf, &'static ProjectType, PathBuf)>,
 ) {
-    let types = detect(scope.guard(), dir);
+    if scope.blocked(dir).is_some() {
+        // Only takes note of it.
+        let _ = scope.read_dir(dir);
+        return;
+    }
+    let types = detect(scope, dir);
     let mut artifact_names: Vec<&str> = Vec::new();
     for t in &types {
         for a in t.artifacts {
@@ -256,8 +262,8 @@ fn cargo_lock_is_held(scope: &Scope, target: &Path) -> bool {
     fn search(scope: &Scope, dir: &Path, levels: usize, locked: &dyn Fn(&Path) -> bool) -> bool {
         locked(dir)
             || levels > 0
-                && !dir.join(".fingerprint").exists()
-                && !dir.join(CARGO_LOCKS[0]).exists()
+                && !scope.exists(dir, ".fingerprint")
+                && !scope.exists(dir, CARGO_LOCKS[0])
                 && scope
                     .read_dir(dir)
                     .into_iter()
@@ -411,7 +417,7 @@ pub fn find(scope: &Scope, max_depth: usize, min_idle_days: u64) -> Vec<ProjectA
 pub fn judge(guard: &Guard, v: &mut [ProjectArtifact], stale_days: u64, host: Option<&Gh>) {
     judge_with(guard, v, stale_days, &|root, git| {
         host.filter(|_| git.has_remote == Some(true))
-            .map(|h| h.inspect(root, git))
+            .map(|h| h.inspect(guard, root, git))
     });
 }
 
@@ -523,7 +529,8 @@ pub struct LocalFolder {
 fn collect_folders(scope: &Scope, dir: &Path, depth: usize, skip: &Path, out: &mut Vec<PathBuf>) {
     // Dotfiles kept in git, or a stray package.json, do not make the home one project.
     if dir != skip
-        && (scope.guard().exists(&dir.join(".git")) || !detect(scope.guard(), dir).is_empty())
+        && scope.blocked(dir).is_none()
+        && (git::has_dot_git(scope.guard(), dir) || !detect(scope, dir).is_empty())
     {
         out.push(dir.to_path_buf());
         return;
@@ -555,7 +562,9 @@ pub fn local_folders(
     let mut v: Vec<LocalFolder> = folders
         .into_par_iter()
         .filter_map(|path| {
-            let in_git = guard.exists(&path.join(".git")) || git::is_tracked(guard, &path);
+            let in_git = git::has_dot_git(guard, &path)
+                || git::is_tracked(guard, &path)
+                || git::is_out_of_reach(guard, &path);
             let has_remote = git::has_remote(guard, &path).filter(|_| in_git);
             // Without the size first, which takes the longest.
             outlook::for_local_folder(in_git, has_remote, u64::MAX, stale_days)?;
@@ -596,7 +605,7 @@ pub fn revalidate(
     let project = path.parent()?;
     let name = path.file_name()?.to_string_lossy().into_owned();
     let scope = guard.enter(project).ok()?;
-    detect(guard, project)
+    detect(&scope, project)
         .into_iter()
         .find(|t| {
             t.artifacts.contains(&name.as_str()) && rule_id == format!("project:{}:{}", t.id, name)

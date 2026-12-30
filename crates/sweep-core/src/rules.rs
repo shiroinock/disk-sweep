@@ -1,4 +1,4 @@
-use crate::guard::{Blocked, Guard, Os};
+use crate::guard::{Blocked, Guard, Os, TOO_MANY_LINKS};
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
 use crate::outlook::{self, Reuse};
 use crate::platform::{Platform, Running};
@@ -6,6 +6,7 @@ use crate::scan::{days_since, is_link, measure};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Built-in rule packs, embedded at compile time.
@@ -154,59 +155,220 @@ fn expand_glob(guard: &Guard, pattern: &str, blocked: &mut dyn FnMut(Blocked)) -
             .map(|g| g.filter_map(|r| r.ok()).collect())
             .unwrap_or_default();
     }
-    let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty()).collect();
-    let mut out = Vec::new();
-    let start = if pattern.starts_with('/') {
-        PathBuf::from("/")
-    } else {
-        std::env::current_dir().unwrap_or_default()
+    let mut walk = GlobWalk {
+        guard,
+        parts: Vec::new(),
+        todo: Vec::new(),
+        blocked,
     };
-    walk_pattern(guard, &start, &parts, blocked, &mut out);
-    out.sort();
-    out.dedup();
-    out
+    walk.run(pattern).unwrap_or_default()
 }
 
-/// Like `glob`, which would open every folder on the way, but stops at protected ones.
-fn walk_pattern(
-    guard: &Guard,
-    at: &Path,
-    rest: &[&str],
-    blocked: &mut dyn FnMut(Blocked),
-    out: &mut Vec<PathBuf>,
-) {
-    let whole = || rest.iter().fold(at.to_path_buf(), |p, r| p.join(r));
-    let Some((first, rest_after)) = rest.split_first() else {
-        match guard.try_enter(at) {
-            Ok(_) if std::fs::metadata(at).is_ok() => out.push(at.to_path_buf()),
-            Ok(_) => {}
-            Err(b) => blocked(Blocked {
-                path: at.to_path_buf(),
-                ..b
-            }),
+/// Does what the `glob` crate (0.3.4) does, which would open every folder on the way, step by
+/// step and in the same order, but stops at protected locations. What a pattern matches decides
+/// what gets deleted, so it must not find anything else; a test compares the two.
+struct GlobWalk<'a> {
+    guard: &'a Guard,
+    parts: Vec<(&'a str, glob::Pattern)>,
+    /// Paths to match with the part of this number, or that matched to the end (`None`).
+    todo: Vec<(Found, Option<usize>)>,
+    blocked: &'a mut dyn FnMut(Blocked),
+}
+
+struct Found {
+    path: PathBuf,
+    /// Also for links to folders.
+    is_dir: bool,
+}
+
+fn has_wildcard(part: &str) -> bool {
+    part.contains(['*', '?', '['])
+}
+
+impl<'a> GlobWalk<'a> {
+    /// `None` for patterns that are not valid.
+    fn run(&mut self, pattern: &'a str) -> Option<Vec<PathBuf>> {
+        glob::Pattern::new(pattern).ok()?;
+        // Relative patterns give relative paths, which `apply` refuses.
+        let (start, rest) = match pattern.strip_prefix('/') {
+            Some(rest) => ("/", rest),
+            None => (".", pattern),
+        };
+        for part in rest.split_terminator('/') {
+            self.parts.push((part, glob::Pattern::new(part).ok()?));
         }
-        return;
-    };
-    if !first.contains(['*', '?', '[']) {
-        return walk_pattern(guard, &at.join(first), rest_after, blocked, out);
-    }
-    let scope = match guard.try_enter(at) {
-        Ok(s) => s,
-        Err(b) => return blocked(Blocked { path: whole(), ..b }),
-    };
-    let Ok(pattern) = glob::Pattern::new(first) else {
-        return;
-    };
-    if *first == "**" {
-        walk_pattern(guard, at, rest_after, blocked, out);
-    }
-    for e in scope.read_dir(at).into_iter().flatten().flatten() {
-        if *first == "**" {
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                walk_pattern(guard, &e.path(), rest, blocked, out);
+        if rest.is_empty() {
+            self.parts.push(("", glob::Pattern::default()));
+        }
+        // A slash at the end asks for folders.
+        let only_dirs = pattern.ends_with('/');
+        let last = self.parts.len() - 1;
+        let mut out = Vec::new();
+        if let Some(start) = self.look(start.into(), 0) {
+            self.fill(0, &start);
+        }
+        while let Some((found, at)) = self.todo.pop() {
+            let Some(mut at) = at else {
+                if found.is_dir || !only_dirs {
+                    out.push(found.path);
+                }
+                continue;
+            };
+            if self.parts[at].0 == "**" {
+                while at < last && self.parts[at + 1].0 == "**" {
+                    at += 1;
+                }
+                if found.is_dir {
+                    self.fill(at, &found);
+                }
+                if at == last {
+                    // Folders below, but neither files nor the folder it started from.
+                    if found.is_dir {
+                        out.push(found.path);
+                    }
+                    continue;
+                }
+                at += 1;
             }
-        } else if pattern.matches(&e.file_name().to_string_lossy()) {
-            walk_pattern(guard, &e.path(), rest_after, blocked, out);
+            if !self.name_matches(at, &found.path) {
+                continue;
+            }
+            if at < last {
+                self.fill(at + 1, &found);
+            } else if found.is_dir || !only_dirs {
+                out.push(found.path);
+            }
+        }
+        Some(out)
+    }
+
+    fn name_matches(&self, part: usize, path: &Path) -> bool {
+        let name = path.file_name().and_then(|n| n.to_str());
+        name.is_some_and(|n| self.parts[part].1.matches(n))
+    }
+
+    /// Reports a location that was left alone, with the names the pattern gives below it.
+    fn leave_out(&mut self, path: &Path, next: usize, b: Blocked) {
+        let names = self.parts[next.min(self.parts.len())..].iter();
+        let names = names.map(|(p, _)| p).take_while(|p| !has_wildcard(p));
+        let path = names.fold(path.to_path_buf(), |all, p| all.join(p));
+        (self.blocked)(Blocked { path, ..b });
+    }
+
+    /// `next`: the first part of the pattern that is about something below `path`.
+    fn look(&mut self, path: PathBuf, next: usize) -> Option<Found> {
+        match self.guard.try_enter(&path) {
+            Ok(_) => {
+                let is_dir = std::fs::metadata(&path).is_ok_and(|m| m.is_dir());
+                Some(Found { path, is_dir })
+            }
+            Err(b) if b.place == TOO_MANY_LINKS => Some(Found {
+                path,
+                is_dir: false,
+            }),
+            Err(b) => {
+                self.leave_out(&path, next, b);
+                None
+            }
+        }
+    }
+
+    /// `found` matches everything before part `at`: goes on below it.
+    fn fill(&mut self, at: usize, found: &Found) {
+        let part = self.parts[at].0;
+        let below = |name: &OsStr| {
+            if found.path == Path::new(".") {
+                PathBuf::from(name)
+            } else {
+                found.path.join(name)
+            }
+        };
+        if !has_wildcard(part) {
+            let Some(next) = self.look(below(part.as_ref()), at + 1) else {
+                return;
+            };
+            let there = match part {
+                "." | ".." => found.is_dir,
+                // Also a link that leads nowhere.
+                _ => std::fs::symlink_metadata(&next.path).is_ok(),
+            };
+            if there {
+                self.advance(at, next);
+            }
+            return;
+        }
+        if !found.is_dir {
+            return;
+        }
+        let listed = self.guard.try_enter(&found.path).map(|scope| {
+            let entries = scope.read_dir(&found.path);
+            (
+                entries.and_then(|e| e.collect::<Result<Vec<_>, _>>()),
+                scope,
+            )
+        });
+        let (mut entries, scope) = match listed {
+            Ok((Ok(entries), scope)) => (entries, scope),
+            // Includes network disks, which are only noticed when listing.
+            Ok((Err(e), _)) => {
+                let b = e.get_ref().and_then(|e| e.downcast_ref::<Blocked>());
+                if let Some(b) = b.cloned() {
+                    self.leave_out(&found.path, at, b);
+                }
+                return;
+            }
+            Err(b) => return self.leave_out(&found.path, at, b),
+        };
+        // After `**` the next name can be at any depth, so the folder itself is what was left out.
+        let next = if part == "**" {
+            self.parts.len()
+        } else {
+            at + 1
+        };
+        entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+        for e in entries {
+            let path = below(&e.file_name());
+            // Leaves out only what the pattern asks for.
+            if part != "**" && !self.name_matches(at, &path) {
+                continue;
+            }
+            let found = match e.file_type() {
+                Ok(t) if !t.is_symlink() => match scope.blocked(&e.path()) {
+                    None => Some(Found {
+                        path,
+                        is_dir: t.is_dir(),
+                    }),
+                    Some(place) => {
+                        let b = Blocked {
+                            path: path.clone(),
+                            place,
+                        };
+                        self.leave_out(&path, next, b);
+                        None
+                    }
+                },
+                _ => self.look(path, next),
+            };
+            self.todo.extend(found.map(|f| (f, Some(at))));
+        }
+        if part.starts_with('.') {
+            for special in [".", ".."] {
+                if self.parts[at].1.matches(special) {
+                    let path = found.path.join(special);
+                    if let Some(f) = self.look(path, at + 1) {
+                        self.advance(at, f);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `found` matches everything up to part `at`.
+    fn advance(&mut self, at: usize, found: Found) {
+        if at + 1 == self.parts.len() {
+            self.todo.push((found, None));
+        } else {
+            self.fill(at + 1, &found);
         }
     }
 }
@@ -374,6 +536,232 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(n, ids.len(), "rule ids must be unique");
+    }
+
+    /// Patterns that end up in `apply`, so nothing but protected locations may make a difference.
+    /// Relative ones need a working directory of their own, and so a process.
+    #[test]
+    fn patterns_match_what_the_glob_crate_matches() {
+        const TREE: &str = "DS_TEST_GLOB_TREE";
+        let Some(d) = std::env::var_os(TREE).map(PathBuf::from) else {
+            use std::os::unix::fs::symlink;
+            let d = std::env::temp_dir().canonicalize().unwrap();
+            let d = d.join(format!("ds-glob-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            let tree = d.join("home/w");
+            for f in [
+                "cache/f",
+                "cache/sub/f",
+                "cache/sub/deep/target/f",
+                "cache/.hidden/f",
+                "a1/target/f",
+                "b2/target",
+                "B3/x/target/f",
+                ".dot/target/f",
+                "build/out",
+                "odd [1]/f",
+                "file.txt",
+                ".profile",
+            ] {
+                std::fs::create_dir_all(tree.join(f).parent().unwrap()).unwrap();
+                std::fs::write(tree.join(f), "").unwrap();
+            }
+            std::fs::create_dir_all(tree.join("empty")).unwrap();
+            for (to, at) in [
+                ("cache", "link-dir"),
+                ("file.txt", "link-file"),
+                ("nowhere", "link-broken"),
+                ("../b2", "a1/link-up"),
+                ("../../b2", "cache/sub/link-b2"),
+            ] {
+                symlink(to, tree.join(at)).unwrap();
+            }
+            std::fs::create_dir_all(d.join("loops/a/b")).unwrap();
+            std::fs::write(d.join("loops/a/f"), "").unwrap();
+            symlink("..", d.join("loops/a/up")).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["patterns_match_what_the_glob_crate_matches", "--nocapture"])
+                .env(TREE, &d)
+                .current_dir(&tree)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            std::fs::remove_dir_all(&d).unwrap();
+            return;
+        };
+        let guard = Guard::new(Os::MacOs, &d.join("home"), &[], false);
+        assert!(guard.active());
+        let mut matched = 0;
+        let mut compare = |pattern: &str| {
+            let expected: Vec<PathBuf> = glob::glob(pattern)
+                .map(|g| g.filter_map(|r| r.ok()).collect())
+                .unwrap_or_default();
+            let mut left_out = |b: Blocked| panic!("{pattern}: {b}");
+            let got = expand_glob(&guard, pattern, &mut left_out);
+            // As text: paths that differ in a slash at the end are equal.
+            let text = |v: &[PathBuf]| {
+                v.iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(text(&got), text(&expected), "{pattern}");
+            matched += usize::from(!got.is_empty());
+        };
+        let patterns = [
+            "*",
+            "**",
+            "***",
+            "",
+            ".",
+            "..",
+            "./",
+            "./*",
+            "../w/*",
+            ".*",
+            "..*",
+            ".*/*",
+            ".?",
+            ".*/f",
+            "[.]*",
+            "**/",
+            "**/*",
+            "**/f",
+            "**/target",
+            "**/target/",
+            "**/target/**",
+            "**/**",
+            "**/**/f",
+            "cache",
+            "cache/",
+            "cache//f",
+            "cache/./f",
+            "cache/../a1",
+            "cache/*",
+            "cache/*/",
+            "cache/**",
+            "cache/**/",
+            "cache/**/*",
+            "cache/**/f",
+            "cache/**/deep/*",
+            "cache/**/deep/**/f",
+            "cache/*/f",
+            "cache/.*",
+            "cache/.",
+            "cache/**/.",
+            "cache/**/..",
+            "*/target",
+            "*/target/",
+            "*/*/target",
+            "*/",
+            "*/*",
+            "*/.",
+            "*/..",
+            "[a-z]*",
+            "[a-z][0-9]",
+            "[!a-z]*",
+            "[A-Z]?/x",
+            "?1",
+            "??",
+            "a?/target/f",
+            "[a-",
+            "a**",
+            "**a",
+            "a/**b",
+            "missing",
+            "missing/*",
+            "missing/**",
+            "*/missing",
+            "file.txt",
+            "file.txt/",
+            "file.txt/*",
+            "file.txt/**",
+            "*.txt",
+            "*.txt/",
+            "link-*",
+            "link-*/",
+            "link-*/*",
+            "link-*/**",
+            "link-dir",
+            "link-dir/",
+            "link-dir/**",
+            "link-dir/**/f",
+            "link-broken",
+            "link-broken/",
+            "link-file",
+            "link-file/",
+            "link-file/*",
+            "odd [[]1]/*",
+            "odd*/*",
+            "empty/*",
+            "empty/**",
+            "empty",
+            ".profile",
+            ".dot/**",
+            "b2/*",
+            "build",
+        ];
+        for p in patterns {
+            compare(p);
+            compare(&format!("{}/{p}", d.join("home/w").display()));
+        }
+        // Links in a circle, up to where the system gives up.
+        for p in [
+            "loops/**",
+            "loops/**/f",
+            "loops/**/*",
+            "loops/a/up/a/*",
+            "loops/**/up/",
+        ] {
+            compare(&format!("{}/{p}", d.display()));
+        }
+        compare("/");
+        compare("//");
+        assert!(matched > 120, "{matched}");
+    }
+
+    #[test]
+    fn patterns_stop_at_protected_locations() {
+        use std::os::unix::fs::symlink;
+        let d = std::env::temp_dir().canonicalize().unwrap();
+        let d = d.join(format!("ds-glob-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for dir in ["Documents/target/x", "code/a/target/x", "elsewhere/target"] {
+            std::fs::create_dir_all(d.join(dir)).unwrap();
+        }
+        symlink(d.join("Documents"), d.join("code/docs")).unwrap();
+        symlink(d.join("elsewhere"), d.join("code/more")).unwrap();
+        let guard = Guard::new(Os::MacOs, &d, &[], false);
+        let expand = |pattern: &str| {
+            let name = |p: &Path| p.strip_prefix(&d).unwrap().display().to_string();
+            let mut left_out = Vec::new();
+            let mut stop = |b: Blocked| left_out.push(name(&b.path));
+            let found = expand_glob(&guard, &d.join(pattern).display().to_string(), &mut stop);
+            let mut found: Vec<String> = found.iter().map(|p| name(p)).collect();
+            found.sort();
+            left_out.sort();
+            (found, left_out)
+        };
+        let all = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (pattern, found, left_out) in [
+            (
+                "**/target",
+                &["code/a/target", "code/more/target", "elsewhere/target"][..],
+                &["Documents", "code/docs"][..],
+            ),
+            (
+                "code/*/target",
+                &["code/a/target", "code/more/target"],
+                &["code/docs/target"],
+            ),
+            ("Documents/target/x", &[], &["Documents/target/x"]),
+            ("Documents/*/x", &[], &["Documents"]),
+            ("code/a*", &["code/a"], &[]),
+            ("[a-z]*", &["code", "elsewhere"], &[]),
+        ] {
+            assert_eq!(expand(pattern), (all(found), all(left_out)), "{pattern}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

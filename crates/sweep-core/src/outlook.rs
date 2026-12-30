@@ -56,6 +56,7 @@ pub const REPOSITORY: &str =
 pub const GIT_FILES: &str = "files inside are tracked by git, or neither tracked nor ignored";
 pub const PROTECTED: &str =
     "macOS protects something inside, which was not measured but would be deleted";
+pub const GIT_NOT_ASKED: &str = "git was not asked, because it could open a location that macOS protects, so nothing tells whether there is unfinished work";
 pub const UNREADABLE: &str = "part of it could not be read, so nothing tells when it was last used";
 
 type Decision = (Verdict, String);

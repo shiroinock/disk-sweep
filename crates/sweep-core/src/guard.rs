@@ -290,7 +290,8 @@ const NETWORK_DISK: Place = Place {
     what: "network disk",
     why: Why::Disk,
 };
-const TOO_MANY_LINKS: Place = Place {
+/// Nothing can open such a path, so this is not about a protected location.
+pub(crate) const TOO_MANY_LINKS: Place = Place {
     what: "chain of links",
     why: Why::Unclear,
 };
@@ -329,6 +330,11 @@ fn names(path: &Path) -> Vec<String> {
         v.remove(0);
     }
     v
+}
+
+/// Whether `path` is `dir` or below it, going by the text.
+pub(crate) fn is_below(path: &Path, dir: &Path) -> bool {
+    names(path).starts_with(&names(dir))
 }
 
 type Table = Vec<(Vec<String>, Place)>;
@@ -410,6 +416,9 @@ pub struct Blocked {
     pub path: PathBuf,
     pub place: Place,
 }
+
+/// To append to a command that is refused without it.
+pub const INCLUDE_FLAG: &str = " --include-protected";
 
 /// What `--include-protected` does, for everyone who may turn it on.
 pub const HOW_TO_INCLUDE: &str = "To measure it anyway, a human can add --include-protected (MCP: include_protected). macOS may then show permission dialogs, and whatever is allowed is allowed for the app that runs disk-sweep, such as the terminal, and so for everything else started from it, AI agents included.";
@@ -570,6 +579,16 @@ impl Guard {
             || matches!(&dir[..], [u, _] if u == "users")
     }
 
+    /// Whether `path` is in the folder `rest` of the user's home, however that is written.
+    pub(crate) fn is_in_home(&self, path: &Path, rest: &Path) -> bool {
+        let (path, rest) = (names(path), names(rest));
+        let below = |h: &Vec<String>| path.strip_prefix(h.as_slice());
+        self.own
+            .iter()
+            .filter_map(below)
+            .any(|p| p.starts_with(&rest))
+    }
+
     /// Distinguishes scans that leave out different things. Empty if nothing is.
     pub(crate) fn key(&self) -> String {
         if self.active() {
@@ -600,12 +619,19 @@ impl Guard {
         std::fs::File::open(path)
     }
 
-    /// `path.exists()`, without following a link into a protected location.
+    /// `path.exists()`, without looking into a protected location on the way or at the end.
     pub fn exists(&self, path: &Path) -> bool {
-        if self.active() && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
-            return self.enter(path).is_ok() && path.exists();
-        }
-        path.exists()
+        (!self.active() || self.enter(path).is_ok()) && path.exists()
+    }
+
+    /// The same rules for the same homes, with protected locations off limits.
+    pub fn strict(&self, more: &[PathBuf]) -> Guard {
+        Guard::new(self.os, &self.home, more, false)
+    }
+
+    /// The same without anything off limits.
+    pub fn including(&self) -> Guard {
+        Guard::new(self.os, &self.home, &[], true)
     }
 }
 
@@ -636,6 +662,31 @@ impl<'a> Scope<'a> {
             Ok(rest) => self.guard.place(&self.real.join(rest)),
             Err(_) => self.guard.try_enter(path).err().map(|b| b.place),
         }
+    }
+
+    /// [`Guard::exists`] for `name` in a folder reached from here without following links.
+    /// Follows the whole path only if there is a link in `name`.
+    pub fn exists(&self, dir: &Path, name: &str) -> bool {
+        let path = dir.join(name);
+        if !self.guard.active() {
+            return path.exists();
+        }
+        if self.blocked(dir).is_some() {
+            return false;
+        }
+        let mut at = dir.to_path_buf();
+        for part in Path::new(name).components() {
+            at.push(part);
+            if self.blocked(&at).is_some() {
+                return false;
+            }
+            match std::fs::symlink_metadata(&at) {
+                Ok(m) if m.is_symlink() => return self.guard.exists(&path),
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Lists a folder reached from here without following links.
@@ -671,15 +722,23 @@ fn device(path: &Path) -> Option<u64> {
     std::fs::symlink_metadata(path).ok().map(|m| m.dev())
 }
 
+/// What `ask` says about `path`, or about the closest folder above that it can tell something
+/// about: a file that is yet to be written ends up on the disk of its folder.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn closest(path: &Path, ask: impl FnMut(&Path) -> Option<bool>) -> bool {
+    path.ancestors().find_map(ask).unwrap_or(false)
+}
+
 /// Network disks can be mounted outside `/Volumes` too. Asks about the mount, not the folder.
 #[cfg(target_os = "macos")]
 fn on_network(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
-    unsafe { libc::statfs(c.as_ptr(), &mut s) == 0 && s.f_flags & libc::MNT_LOCAL as u32 == 0 }
+    closest(path, |p| {
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+        let known = unsafe { libc::statfs(c.as_ptr(), &mut s) } == 0;
+        known.then_some(s.f_flags & libc::MNT_LOCAL as u32 == 0)
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -939,6 +998,24 @@ pub(crate) mod tests {
         let all = Guard::new(Os::MacOs, &home, &[], true);
         assert!(all.enter(&d.join("docs")).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_does_not_exist_yet_is_judged_by_its_folder() {
+        let ask = |p: &Path| match p.to_str().unwrap() {
+            "/mnt/share" => Some(true),
+            "/" | "/mnt" | "/mnt/share/local" => Some(false),
+            _ => None,
+        };
+        for (path, network) in [
+            ("/mnt/share", true),
+            ("/mnt/share/new/plan.json", true),
+            ("/mnt/share/local/plan.json", false),
+            ("/mnt/plan.json", false),
+            ("/new/plan.json", false),
+        ] {
+            assert_eq!(closest(Path::new(path), ask), network, "{path}");
+        }
     }
 
     #[test]

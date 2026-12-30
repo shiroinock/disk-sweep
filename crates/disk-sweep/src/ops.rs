@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use sweep_core::guard::{Guard, HOW_TO_INCLUDE};
+use sweep_core::guard::{Guard, HOW_TO_INCLUDE, INCLUDE_FLAG};
 use sweep_core::host::Gh;
 use sweep_core::model::{CandidateStatus, LoginRisk};
 use sweep_core::outlook::{Verdict, STALE_DAYS};
@@ -283,10 +283,13 @@ pub fn projects(p: &dyn Platform, a: &ProjectArgs) -> Result<Value> {
         projects::local_folders(&scope, max_depth, stale_days, &p.home())
     };
     folders.retain(|f| f.bytes >= min);
-    // `make_plan` refuses anything that is in use, so do not promise it.
-    let (ready, blocked): (Vec<_>, Vec<_>) = found
-        .iter()
-        .partition(|p| p.candidate.status == CandidateStatus::Ready);
+    // `make_plan` refuses anything that is in use, so do not promise it. What holds a protected
+    // location is refused as well, but no app is in the way.
+    let with = |f: fn(&CandidateStatus) -> bool| -> Vec<_> {
+        found.iter().filter(|p| f(&p.candidate.status)).collect()
+    };
+    let ready = with(|s| *s == CandidateStatus::Ready);
+    let blocked = with(|s| matches!(s, CandidateStatus::BlockedRunning { .. }));
     let sum =
         |v: &[&projects::ProjectArtifact]| -> u64 { v.iter().map(|p| p.candidate.bytes).sum() };
     let v = json!({
@@ -405,8 +408,9 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
         "disk-sweep apply --plan {} --yes",
         platform::shell_quote(&out)
     );
-    if plan.items.iter().any(|i| guard.place(&i.path).is_some()) {
-        cmd.push_str(" --include-protected");
+    let include = needs_include(p, &guard, &a.target, &out, &plan);
+    if include {
+        cmd.push_str(INCLUDE_FLAG);
     }
     if needs_sudo {
         cmd = format!("sudo {cmd}");
@@ -420,9 +424,53 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
         // What the selection covers but the plan leaves out, and why.
         "excluded": excluded,
         "apply_command": cmd,
-        "next_step": "Show this list to the human. Applying deletes permanently; only run apply after they approve, or let them run apply_command themselves.",
+        "next_step": format!(
+            "Show this list to the human. Applying deletes permanently; only run apply after they approve, or let them run apply_command themselves.{}",
+            if include { INCLUDE_NOTE } else { "" }
+        ),
     });
     Ok(with_left_out(v, &guard))
+}
+
+/// Goes with a command that has the flag, for whoever did not ask for it.
+const INCLUDE_NOTE: &str = " It has --include-protected, because part of the plan, or git for one of its projects, leads to a location that macOS protects: macOS may show permission dialogs, and what is allowed is allowed for the app that runs disk-sweep and everything else started from it. Tell the human.";
+
+/// Whether `apply` would refuse the plan, or skip part of it, without `--include-protected`.
+fn needs_include(
+    p: &dyn Platform,
+    guard: &Guard,
+    t: &TargetArgs,
+    plan_file: &Path,
+    plan: &Plan,
+) -> bool {
+    let strict = guard.strict(&plan.homes);
+    let is_out = |f: &Path| strict.try_enter(f).is_err();
+    // A plan made without protected locations has nothing that contains one.
+    let look_inside = !guard.active();
+    strict.active()
+        && (is_out(plan_file)
+            || t.rules_dirs(p).last().is_some_and(|d| is_out(d))
+            || plan
+                .items
+                .iter()
+                .any(|i| plan::needs_protected(&strict, i, look_inside)))
+}
+
+/// The command to apply a plan that was made earlier.
+pub fn apply_command(p: &dyn Platform, plan_file: &Path, include_protected: bool) -> String {
+    let guard = guard(p, &[], include_protected);
+    let read = || -> Option<Plan> { serde_json::from_slice(&guard.read(plan_file).ok()?).ok() };
+    // It may have been made with everything included.
+    let all = guard.including();
+    let include = include_protected
+        || guard.try_enter(plan_file).is_err()
+        || read()
+            .is_some_and(|plan| needs_include(p, &all, &TargetArgs::default(), plan_file, &plan));
+    format!(
+        "disk-sweep apply --plan {} --yes{}",
+        platform::shell_quote(plan_file),
+        if include { INCLUDE_FLAG } else { "" }
+    )
 }
 
 fn writable_parent(p: &Path) -> bool {

@@ -143,8 +143,9 @@ impl Platform for MacPlatform {
             DenyReason::Permission => (
                 "Blocked by Unix permissions (often another user's home). Ask the human to run the command themselves; never ask for their password.".into(),
                 Some(format!(
-                    "sudo disk-sweep scan {} --depth 3 --out /tmp/disk-sweep-scan.json",
-                    platform::shell_quote(path)
+                    "sudo disk-sweep scan {} --depth 3 --out /tmp/disk-sweep-scan.json{}",
+                    platform::shell_quote(path),
+                    self.include_flag(path)
                 )),
             ),
             DenyReason::Other => ("Read failed.".into(), None),

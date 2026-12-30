@@ -1,3 +1,4 @@
+use crate::git;
 use crate::guard::{Guard, Scope};
 use crate::model::{Action, Candidate, CandidateStatus, LoginRisk};
 use crate::outlook::{self, Verdict};
@@ -208,6 +209,20 @@ fn changed(
     outlook::no_longer_delete(now.outlook.as_ref(), used_since)
 }
 
+fn git_not_asked(guard: &Guard, item: &PlanItem) -> Option<&'static str> {
+    let project = item.path.parent().filter(|_| is_project(&item.rule_id))?;
+    git::is_out_of_reach(guard, project).then_some(outlook::GIT_NOT_ASKED)
+}
+
+/// Whether [`apply`] would skip `item` with `strict`, a guard that lets nothing pass.
+/// `look_inside`: it is not known yet whether there are protected locations in it.
+pub fn needs_protected(strict: &Guard, item: &PlanItem, look_inside: bool) -> bool {
+    let Ok(scope) = strict.try_enter(&item.path) else {
+        return true;
+    };
+    git_not_asked(strict, item).is_some() || look_inside && measure(&scope).protected
+}
+
 pub fn apply(
     guard: &Guard,
     plan: &Plan,
@@ -235,14 +250,14 @@ pub fn apply(
                 continue;
             }
         };
+        // Also for what the human named: they do not know of work that git would have shown.
+        if let Some(why) = git_not_asked(guard, item) {
+            skip(&mut rep, why.into());
+            continue;
+        }
         // Before the check for running programs, which has to be as close to the removal as
         // possible: reading the history takes a while.
-        if item.require_merged
-            && !item
-                .path
-                .parent()
-                .is_some_and(|p| crate::git::is_merged(guard, p))
-        {
+        if item.require_merged && !item.path.parent().is_some_and(|p| git::is_merged(guard, p)) {
             skip(
                 &mut rep,
                 "checkout is no longer clean and merged into the default branch".into(),

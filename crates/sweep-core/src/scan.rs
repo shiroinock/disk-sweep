@@ -518,7 +518,13 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
             files: r.direct_files,
             nodes: direct_top.iter().map(|(f, b)| leaf(f, *b, 1)).collect(),
             top_files: direct_top,
-            denied: vec![],
+            // Such as a link to another disk. Folders are looked at again below.
+            denied: r
+                .denied
+                .iter()
+                .filter(|(p, why)| *why == DenyReason::Protected && p.parent() == Some(path))
+                .cloned()
+                .collect(),
             subdirs: r.subdirs.iter().map(|s| path.join(s)).collect(),
             incomplete: false,
         }

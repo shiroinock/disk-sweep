@@ -1,9 +1,8 @@
 //! Whether the work in a git checkout has already landed on the default branch.
 //! Read-only and offline: it only looks at refs that were fetched earlier.
 
-use crate::guard::Guard;
+use crate::guard::{is_below, Guard};
 use crate::platform::find_program;
-use crate::scan::measure;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -57,6 +56,13 @@ pub struct GitInfo {
     pub unpushed: Option<bool>,
 }
 
+/// Whether `dir` is the top of a checkout. A link into a protected location counts: git would
+/// follow it.
+pub(crate) fn has_dot_git(guard: &Guard, dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    guard.exists(&dot_git) || guard.try_enter(&dot_git).is_err()
+}
+
 /// The checkout containing `dir`. `.git` is a file in linked worktrees.
 pub fn checkout_root(guard: &Guard, dir: &Path) -> Option<PathBuf> {
     // Relative roots and symlinks hide the real parents.
@@ -64,13 +70,22 @@ pub fn checkout_root(guard: &Guard, dir: &Path) -> Option<PathBuf> {
         .canonicalize(dir)
         .ok()?
         .ancestors()
-        .find(|d| guard.exists(&d.join(".git")))
+        .find(|d| has_dot_git(guard, d))
         .map(Path::to_path_buf)
 }
 
+/// Whether `project` is in a checkout that git is not asked about, because it could open a
+/// protected location. Nothing tells then whether there is unfinished work.
+pub(crate) fn is_out_of_reach(guard: &Guard, project: &Path) -> bool {
+    guard.active() && checkout_root(guard, project).is_some() && !may_run(guard, project)
+}
+
 /// Whether git, which knows nothing of the guard, would keep out of protected locations when
-/// started in `dir`. It lists untracked folders, reads the repository wherever that is, and
-/// follows its settings. Every public function that runs git in a new place asks this first.
+/// started in `dir`. It reads the repository wherever that is, and follows its settings. Every
+/// public function that runs git in a new place asks this first.
+///
+/// This does not walk the checkout, so it misses a protected location with an unusual place,
+/// such as a photo library between the sources: `git status` lists untracked folders.
 fn may_run(guard: &Guard, dir: &Path) -> bool {
     if !guard.active() {
         return true;
@@ -78,33 +93,40 @@ fn may_run(guard: &Guard, dir: &Path) -> bool {
     if guard.enter(dir).is_err() {
         return false;
     }
-    let Some(root) = checkout_root(guard, dir) else {
-        return true;
-    };
-    if let Some(known) = guard.git.lock().unwrap().get(&root) {
+    let root = checkout_root(guard, dir);
+    // Without a checkout only the settings of the user count. Keep those under an empty path.
+    let key = root.clone().unwrap_or_default();
+    if root.is_none() && in_bare_repository(guard, dir) {
+        return false;
+    }
+    if let Some(known) = guard.git.lock().unwrap().get(&key) {
         return *known;
     }
-    let ok = !guard.has_places_below(&root)
-        && user_config_is_open(guard)
-        && repository_is_open(guard, &root)
-        && guard.enter(&root).is_ok_and(|s| !measure(&s).protected);
-    guard.git.lock().unwrap().insert(root, ok);
+    let ok = match &root {
+        Some(root) => !guard.has_places_below(root) && repository_is_open(guard, root),
+        None => user_config_is_open(&Settings {
+            guard,
+            root: Path::new("/"),
+            git_dirs: vec![],
+        }),
+    };
+    guard.git.lock().unwrap().insert(key, ok);
     ok
 }
 
-fn user_config_is_open(guard: &Guard) -> bool {
-    let home = guard.home();
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    config_is_open(guard, &home.join(".gitconfig"), 0)
-        && config_is_open(guard, &xdg.join("git/config"), 0)
-        && ["git/ignore", "git/attributes"]
-            .iter()
-            .all(|f| guard.enter(&xdg.join(f)).is_ok())
+/// git also finds repositories that have no checkout. They are of no use here.
+fn in_bare_repository(guard: &Guard, dir: &Path) -> bool {
+    guard.canonicalize(dir).is_ok_and(|real| {
+        real.ancestors().any(|d| {
+            ["HEAD", "objects", "refs"]
+                .iter()
+                .all(|f| std::fs::symlink_metadata(d.join(f)).is_ok())
+        })
+    })
 }
 
-/// Whether the repository of the checkout, and what it borrows from, can be read.
+/// Whether the repository of the checkout, what it borrows from, and the settings that apply
+/// to it can be read.
 fn repository_is_open(guard: &Guard, root: &Path) -> bool {
     let dot_git = root.join(".git");
     let points_to = |file: &Path, prefix: &str| {
@@ -116,72 +138,311 @@ fn repository_is_open(guard: &Guard, root: &Path) -> bool {
         return false;
     }
     let git_dir = points_to(&dot_git, "gitdir: ").unwrap_or(dot_git);
-    if guard.enter(&git_dir).is_err() {
+    let Ok(real_git_dir) = guard.enter(&git_dir).map(|_| guard.canonicalize(&git_dir)) else {
         return false;
-    }
+    };
     let common = points_to(&git_dir.join("commondir"), "").unwrap_or_else(|| git_dir.clone());
-    let parts = [
-        "objects",
-        "refs",
-        "logs",
-        "info",
-        "packed-refs",
-        "worktrees",
-    ];
+    let parts = ["refs", "logs", "info", "packed-refs", "worktrees"];
     let own = ["HEAD", "index", "commondir"];
     let mut stores = vec![common.join("objects")];
     let mut seen = 0;
     while let Some(store) = stores.pop() {
         let list = store.join("info/alternates");
         seen += 1;
-        if seen > 20 || guard.enter(&store).is_err() || guard.enter(&list).is_err() {
+        if seen > 20
+            || [&store, &store.join("pack"), &list]
+                .iter()
+                .any(|p| guard.enter(p).is_err())
+        {
             return false;
         }
-        let text = guard.read_to_string(&list).unwrap_or_default();
-        stores.extend(text.lines().map(|l| store.join(l)));
+        let text = guard.read(&list).unwrap_or_default();
+        for line in text.split(|b| *b == b'\n') {
+            match line {
+                [] | [b'#', ..] => {}
+                // Quoted, with escapes.
+                [b'"', ..] => return false,
+                _ => stores.push(store.join(OsStr::from_bytes(line))),
+            }
+        }
     }
+    let settings = Settings {
+        guard,
+        root,
+        git_dirs: std::iter::once(git_dir.clone())
+            .chain(real_git_dir.ok())
+            .collect(),
+    };
     parts.iter().all(|p| guard.enter(&common.join(p)).is_ok())
         && own.iter().all(|p| guard.enter(&git_dir.join(p)).is_ok())
-        && config_is_open(guard, &common.join("config"), 0)
-        && config_is_open(guard, &git_dir.join("config.worktree"), 0)
+        && user_config_is_open(&settings)
+        && settings.are_open(&common.join("config"), 0)
+        && settings.are_open(&git_dir.join("config.worktree"), 0)
 }
 
-/// Whether a config file, and the files and folders it names, are outside protected locations.
-fn config_is_open(guard: &Guard, file: &Path, depth: usize) -> bool {
-    if depth > 5 || guard.enter(file).is_err() {
+/// Whether the settings that apply everywhere can be read, wherever the environment says they
+/// are. [`git_bytes`] passes on the variables that are looked at here, and none of the others
+/// that lead to other files. A system file elsewhere, such as Homebrew's, is not known here.
+fn user_config_is_open(settings: &Settings) -> bool {
+    let guard = settings.guard;
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    // Settings given to a git that started this can name any file. Without the objects that are
+    // elsewhere git fails, and would not show unfinished work. So neither passed on nor ignored.
+    let unclear = [
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ];
+    if unclear.iter().any(|v| var(v).is_some()) {
         return false;
     }
-    let text = match guard.read(file) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => return true,
+    let home = guard.home();
+    let xdg = var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let mut files = match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        Some(file) => vec![PathBuf::from(file)],
+        None => vec![home.join(".gitconfig"), xdg.join("git/config")],
     };
-    let dir = file.parent().unwrap_or(file);
-    text.lines().all(|line| {
-        let Some((key, value)) = line.split_once('=') else {
-            return true;
-        };
-        // A setting may follow its section on the same line.
-        let key = key.rsplit(']').next().unwrap_or(key).trim();
-        let key = key.to_ascii_lowercase();
-        if !["path", "worktree", "excludesfile", "attributesfile"].contains(&key.as_str()) {
-            return true;
-        }
-        let value = value.trim().trim_matches('"');
-        let path = match value.strip_prefix("~/") {
-            Some(rest) => guard.home().join(rest),
-            None => dir.join(value),
-        };
-        guard.enter(&path).is_ok() && (key != "path" || config_is_open(guard, &path, depth + 1))
-    })
+    // Any other value may mean that git does read it.
+    if !var("GIT_CONFIG_NOSYSTEM").is_some_and(|v| v == "1" || v == "true") {
+        files.push(var("GIT_CONFIG_SYSTEM").map_or("/etc/gitconfig".into(), PathBuf::from));
+    }
+    files.retain(|f| !f.as_os_str().is_empty());
+    // git would look for a relative one from where it runs.
+    files
+        .iter()
+        .all(|f| f.is_absolute() && settings.are_open(f, 0))
+        && ["git/ignore", "git/attributes"]
+            .iter()
+            .all(|f| guard.enter(&xdg.join(f)).is_ok())
 }
 
-/// Runs git in `dir`; `None` if it could not run or exited with an error.
+/// Judges config files by what they make git open in one checkout.
+struct Settings<'a> {
+    guard: &'a Guard,
+    /// Where git runs.
+    root: &'a Path,
+    /// The directory of the repository, as it is written and as it is.
+    git_dirs: Vec<PathBuf>,
+}
+
+impl Settings<'_> {
+    /// Whether a config file, and the files and folders it names, are outside protected
+    /// locations. What is unclear counts as inside.
+    fn are_open(&self, file: &Path, depth: usize) -> bool {
+        if depth > 5 || self.guard.enter(file).is_err() {
+            return false;
+        }
+        let Ok(bytes) = self.guard.read(file) else {
+            return true;
+        };
+        let Some(entries) = config_entries(&String::from_utf8_lossy(&bytes)) else {
+            return false;
+        };
+        let dir = file.parent().unwrap_or(file);
+        entries.iter().all(|e| {
+            let base = match (e.section.as_str(), e.key.as_str()) {
+                ("include", "path") | ("core", "worktree") => dir,
+                ("includeif", "path") => {
+                    if self.is_for_elsewhere(&e.subsection) {
+                        return true;
+                    }
+                    dir
+                }
+                ("core", "excludesfile" | "attributesfile")
+                | ("mailmap", "file")
+                | ("trace2", "normaltarget" | "perftarget" | "eventtarget") => self.root,
+                _ => return true,
+            };
+            if e.value.is_empty() {
+                return true;
+            }
+            let path = match e.value.strip_prefix("~/") {
+                Some(rest) => self.guard.home().join(rest),
+                // Homes of others, `%(prefix)`, `:(optional)`.
+                None if e.value.starts_with(['~', '%', ':']) => return false,
+                None => base.join(&e.value),
+            };
+            self.guard.enter(&path).is_ok()
+                && (!e.section.starts_with("include") || self.are_open(&path, depth + 1))
+        })
+    }
+
+    /// Whether the condition of an `includeIf` certainly does not hold here. Only for a plain
+    /// folder in `gitdir:`; anything else might hold.
+    fn is_for_elsewhere(&self, condition: &str) -> bool {
+        let pattern = condition
+            .strip_prefix("gitdir:")
+            .or_else(|| condition.strip_prefix("gitdir/i:"));
+        let Some(pattern) = pattern else {
+            return false;
+        };
+        let folder = pattern.strip_suffix("**").unwrap_or(pattern);
+        if !folder.is_ascii()
+            || folder.contains(['*', '?', '[', '\\'])
+            || folder.split('/').any(|p| p == "..")
+        {
+            return false;
+        }
+        let holds = |dir: &PathBuf| match folder.strip_prefix("~/") {
+            Some(rest) => self.guard.is_in_home(dir, Path::new(rest)),
+            None => is_below(dir, Path::new(folder)),
+        };
+        (folder.starts_with('/') || folder.starts_with("~/")) && !self.git_dirs.iter().any(holds)
+    }
+}
+
+/// One setting. Section and key are in lower case.
+#[derive(Debug, PartialEq, Eq)]
+struct ConfigEntry {
+    section: String,
+    subsection: String,
+    key: String,
+    value: String,
+}
+
+/// The settings in a git config file; `None` if it is not valid.
+fn config_entries(text: &str) -> Option<Vec<ConfigEntry>> {
+    let text = text.replace("\r\n", "\n");
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    let mut out = Vec::new();
+    let (mut section, mut subsection) = (String::new(), String::new());
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {}
+            '#' | ';' => {
+                chars.by_ref().find(|c| *c == '\n');
+            }
+            '[' => {
+                (section, subsection) = (String::new(), String::new());
+                loop {
+                    match chars.next()? {
+                        ']' => break,
+                        '\n' => return None,
+                        '"' => loop {
+                            match chars.next()? {
+                                '"' => break,
+                                '\n' => return None,
+                                '\\' => subsection.push(chars.next()?),
+                                c => subsection.push(c),
+                            }
+                        },
+                        c if c.is_whitespace() => {}
+                        c => section.push(c.to_ascii_lowercase()),
+                    }
+                }
+            }
+            c if c.is_ascii_alphabetic() => {
+                let mut key = c.to_ascii_lowercase().to_string();
+                while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '-') {
+                    key.push(c.to_ascii_lowercase());
+                }
+                while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+                let value = match chars.next() {
+                    Some('=') => config_value(&mut chars)?,
+                    Some('\n') | None => String::new(),
+                    Some('#' | ';') => {
+                        chars.by_ref().find(|c| *c == '\n');
+                        String::new()
+                    }
+                    Some(_) => return None,
+                };
+                out.push(ConfigEntry {
+                    section: section.clone(),
+                    subsection: subsection.clone(),
+                    key,
+                    value,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The rest of a setting after `=`, up to the end of the line.
+fn config_value(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<String> {
+    let mut value = String::new();
+    // What is longer than this are spaces at the end.
+    let mut kept = 0;
+    let (mut quoted, mut comment) = (false, false);
+    loop {
+        match chars.next() {
+            None | Some('\n') if quoted => return None,
+            None | Some('\n') => break,
+            Some(_) if comment => {}
+            Some('#' | ';') if !quoted => comment = true,
+            Some('"') => {
+                quoted = !quoted;
+                kept = value.len();
+            }
+            Some('\\') => {
+                match chars.next()? {
+                    // Goes on in the next line.
+                    '\n' => continue,
+                    'n' => value.push('\n'),
+                    't' => value.push('\t'),
+                    'b' => value.push('\u{8}'),
+                    c @ ('"' | '\\') => value.push(c),
+                    _ => return None,
+                }
+                kept = value.len();
+            }
+            Some(c) if quoted || !c.is_whitespace() => {
+                value.push(c);
+                kept = value.len();
+            }
+            Some(c) if !value.is_empty() => value.push(c),
+            Some(_) => {}
+        }
+    }
+    value.truncate(kept);
+    Some(value)
+}
+
+/// Variables that make git open other files than [`may_run`] looked at, or write some. The
+/// values of `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` were looked at, so those stay.
+fn leads_git_elsewhere(variable: &str) -> bool {
+    [
+        "GIT_CONFIG",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_REFERENCE_BACKEND",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        // Another way to write where it starts, which `includeIf` would take into account.
+        "PWD",
+    ]
+    .contains(&variable)
+        || ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_TRACE"]
+            .iter()
+            .any(|p| variable.starts_with(p))
+}
+
+/// Where git runs. Only for places that [`may_run`] allowed.
+#[derive(Clone, Copy)]
+struct Repo<'a> {
+    guard: &'a Guard,
+    dir: &'a Path,
+}
+
+/// Runs git in `repo`; `None` if it could not run or exited with an error.
 ///
 /// Repositories are not trusted: listing them must not run commands from their config.
-fn git_bytes(dir: &Path, config: &[(String, &str)], args: &[&str]) -> Option<Vec<u8>> {
+fn git_bytes(repo: Repo, config: &[(String, &str)], args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = Command::new(find_program("git", &[])?);
+    if repo.guard.active() {
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(leads_git_elsewhere) {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.env("HOME", repo.guard.home());
+    }
     cmd.arg("-C")
-        .arg(dir)
+        .arg(repo.dir)
         .args(["-c", "core.fsmonitor=false"])
         // Would run `gpg.program`.
         .args(["-c", "log.showSignature=false"])
@@ -206,13 +467,13 @@ fn git_bytes(dir: &Path, config: &[(String, &str)], args: &[&str]) -> Option<Vec
 }
 
 /// Output that is not UTF-8 counts as a failure: a mangled filter name would not be turned off.
-fn git_with(dir: &Path, config: &[(String, &str)], args: &[&str]) -> Option<String> {
-    let out = String::from_utf8(git_bytes(dir, config, args)?).ok()?;
+fn git_with(repo: Repo, config: &[(String, &str)], args: &[&str]) -> Option<String> {
+    let out = String::from_utf8(git_bytes(repo, config, args)?).ok()?;
     Some(out.trim_end().to_string())
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    git_with(dir, &[], args)
+fn git(repo: Repo, args: &[&str]) -> Option<String> {
+    git_with(repo, &[], args)
 }
 
 /// Whether git reads `GIT_CONFIG_COUNT` (2.31). Older versions ignore it without a word,
@@ -226,11 +487,11 @@ fn reads_config_from_env(version: &str) -> bool {
 }
 
 /// Settings that turn off every configured content filter, which `status` would run.
-fn without_filters(root: &Path) -> Option<Vec<(String, &'static str)>> {
-    if !reads_config_from_env(&git(root, &["version"])?) {
+fn without_filters(repo: Repo) -> Option<Vec<(String, &'static str)>> {
+    if !reads_config_from_env(&git(repo, &["version"])?) {
         return None;
     }
-    let keys = git(root, &["config", "--null", "--name-only", "--list"])?;
+    let keys = git(repo, &["config", "--null", "--name-only", "--list"])?;
     let mut drivers: Vec<&str> = keys
         .split('\0')
         .filter(|k| k.starts_with("filter."))
@@ -251,29 +512,30 @@ fn without_filters(root: &Path) -> Option<Vec<(String, &'static str)>> {
 
 /// Name of the ref that `name` points to, without `prefix`. `--short` would add `heads/`
 /// when a tag has the same name.
-fn points_to(root: &Path, name: &str, prefix: &str) -> Option<String> {
-    let full = git(root, &["symbolic-ref", "-q", name])?;
+fn points_to(repo: Repo, name: &str, prefix: &str) -> Option<String> {
+    let full = git(repo, &["symbolic-ref", "-q", name])?;
     full.strip_prefix(prefix).map(str::to_string)
 }
 
 /// Only what `origin/HEAD` says: a branch called `main` need not be the default one.
-fn default_branch(root: &Path) -> Option<String> {
-    points_to(root, "refs/remotes/origin/HEAD", "refs/remotes/").filter(|r| {
+fn default_branch(repo: Repo) -> Option<String> {
+    points_to(repo, "refs/remotes/origin/HEAD", "refs/remotes/").filter(|r| {
         let full = format!("refs/remotes/{r}");
-        git(root, &["rev-parse", "-q", "--verify", &full]).is_some()
+        git(repo, &["rev-parse", "-q", "--verify", &full]).is_some()
     })
 }
 
 /// Whether `status` may stay silent about edits, because files are marked `assume-unchanged`
 /// or `skip-worktree`. Sparse checkouts mark the files they leave out; those do not exist.
-fn hides_changes(root: &Path) -> Option<bool> {
-    let files = git_bytes(root, &[], &["ls-files", "-v", "-z"])?;
+fn hides_changes(repo: Repo) -> Option<bool> {
+    let files = git_bytes(repo, &[], &["ls-files", "-v", "-z"])?;
     Some(files.split(|b| *b == 0).any(|entry| {
         match entry {
             [tag, b' ', path @ ..] => {
                 tag.is_ascii_lowercase()
                     || *tag == b'S'
-                        && root
+                        && repo
+                            .dir
                             .join(OsStr::from_bytes(path))
                             .symlink_metadata()
                             .is_ok()
@@ -295,11 +557,12 @@ pub fn inspect(guard: &Guard, root: &Path) -> GitInfo {
             unpushed: None,
         };
     }
-    let base = default_branch(root);
-    let branch = points_to(root, "HEAD", "refs/heads/");
-    let own_tree = reads_own_tree(guard, root).unwrap_or(false);
+    let repo = Repo { guard, dir: root };
+    let base = default_branch(repo);
+    let branch = points_to(repo, "HEAD", "refs/heads/");
+    let own_tree = reads_own_tree(repo).unwrap_or(false);
     let tree = if own_tree {
-        tree_state(root).unwrap_or(Tree::Unknown)
+        tree_state(repo).unwrap_or(Tree::Unknown)
     } else {
         Tree::Unknown
     };
@@ -309,21 +572,21 @@ pub fn inspect(guard: &Guard, root: &Path) -> GitInfo {
         _ if !own_tree => MergeState::Unknown,
         (Some(base), Some(branch)) if is_long_lived(branch, base) => MergeState::LongLived,
         (Some(base), Some(branch)) => match tree {
-            Tree::Clean => merge_state(root, base, branch).unwrap_or(MergeState::Unknown),
+            Tree::Clean => merge_state(repo, base, branch).unwrap_or(MergeState::Unknown),
             Tree::Dirty => MergeState::Dirty,
             Tree::FiltersNotRun => MergeState::FiltersNotRun,
             Tree::Unknown => MergeState::Unknown,
         },
     };
     let unpushed = git(
-        root,
+        repo,
         &["rev-list", "--count", "HEAD", "--not", "--remotes", "--"],
     );
     GitInfo {
         state,
         branch,
         base,
-        commit: git(root, &["rev-parse", "-q", "--verify", "HEAD"]),
+        commit: git(repo, &["rev-parse", "-q", "--verify", "HEAD"]),
         has_remote: has_remote(guard, root),
         uncommitted: match tree {
             Tree::Clean => Some(false),
@@ -338,7 +601,7 @@ pub fn has_remote(guard: &Guard, dir: &Path) -> Option<bool> {
     if !may_run(guard, dir) {
         return None;
     }
-    git(dir, &["remote"]).map(|r| !r.is_empty())
+    git(Repo { guard, dir }, &["remote"]).map(|r| !r.is_empty())
 }
 
 /// A branch somewhere else that a pull request for this checkout could come from.
@@ -484,8 +747,12 @@ impl RemoteRefs {
 
 /// `None` if there is no `origin` among several remotes, or git could not tell.
 /// `info` is what [`inspect`] found, which says nothing where git may not run.
-pub fn pushed(root: &Path, info: &GitInfo) -> Option<Pushed> {
+pub fn pushed(guard: &Guard, root: &Path, info: &GitInfo) -> Option<Pushed> {
     info.has_remote?;
+    if !may_run(guard, root) {
+        return None;
+    }
+    let root = Repo { guard, dir: root };
     let names = git(root, &["remote"])?;
     let names: Vec<&str> = names.lines().collect();
     let main_remote = match names[..] {
@@ -603,19 +870,20 @@ enum Tree {
 }
 
 /// Whether what git says is about the files in `root`, and all of them.
-fn reads_own_tree(guard: &Guard, root: &Path) -> Option<bool> {
+fn reads_own_tree(repo: Repo) -> Option<bool> {
+    let Repo { guard, dir: root } = repo;
     // `core.worktree` can make git look at another directory than this one.
-    let top = git(root, &["rev-parse", "--show-toplevel"])?;
+    let top = git(repo, &["rev-parse", "--show-toplevel"])?;
     if guard.canonicalize(Path::new(&top)).ok()? != guard.canonicalize(root).ok()? {
         return Some(false);
     }
     // `status` would run git inside submodules with their own config, and a submodule's
     // state says nothing about the project that contains it.
-    let superproject = git(root, &["rev-parse", "--show-superproject-working-tree"])?;
+    let superproject = git(repo, &["rev-parse", "--show-superproject-working-tree"])?;
     Some(!root.join(".gitmodules").exists() && superproject.is_empty())
 }
 
-fn tree_state(root: &Path) -> Option<Tree> {
+fn tree_state(repo: Repo) -> Option<Tree> {
     // Set the mode here: `status.showUntrackedFiles=no` would hide unfinished work.
     let status = [
         "status",
@@ -624,15 +892,15 @@ fn tree_state(root: &Path) -> Option<Tree> {
         "--untracked-files=normal",
         "--ignore-submodules=dirty",
     ];
-    let changes = git_with(root, &without_filters(root)?, &status)?;
+    let changes = git_with(repo, &without_filters(repo)?, &status)?;
     if !changes.is_empty() {
-        return Some(if only_filtered_files(root, &changes) {
+        return Some(if only_filtered_files(repo, &changes) {
             Tree::FiltersNotRun
         } else {
             Tree::Dirty
         });
     }
-    Some(if hides_changes(root)? {
+    Some(if hides_changes(repo)? {
         Tree::Unknown
     } else {
         Tree::Clean
@@ -640,17 +908,17 @@ fn tree_state(root: &Path) -> Option<Tree> {
 }
 
 /// For a clean checkout.
-fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
+fn merge_state(repo: Repo, base: &str, branch: &str) -> Option<MergeState> {
     let base = format!("refs/remotes/{base}");
-    let ahead = git(root, &["rev-list", "--count", &format!("{base}..HEAD")])?;
+    let ahead = git(repo, &["rev-list", "--count", &format!("{base}..HEAD")])?;
     if ahead != "0" {
         return Some(MergeState::Unmerged);
     }
-    let head = git(root, &["rev-parse", "HEAD"])?;
+    let head = git(repo, &["rev-parse", "HEAD"])?;
     // Merge commits keep the default branch as first parent, so commits that came in
     // through a merge are reachable but not on this chain.
     let log = git_bytes(
-        root,
+        repo,
         &[],
         &["log", "--first-parent", "--format=%H %P%x09%s", &base],
     )?;
@@ -668,7 +936,7 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
     });
     let committed_here = || {
         let log = git(
-            root,
+            repo,
             &[
                 "reflog",
                 "show",
@@ -694,7 +962,7 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
 
 /// Whether every change is an unstaged edit of a file with a content filter such as Git LFS.
 /// With filters off, git cannot tell those from unchanged files.
-fn only_filtered_files(root: &Path, changes: &str) -> bool {
+fn only_filtered_files(repo: Repo, changes: &str) -> bool {
     let paths: Option<Vec<&str>> = changes
         .split_terminator('\0')
         .map(|c| c.strip_prefix(" M "))
@@ -705,7 +973,7 @@ fn only_filtered_files(root: &Path, changes: &str) -> bool {
     let mut args = vec!["check-attr", "-z", "filter", "--"];
     args.extend(&paths);
     // Path, attribute name and value for each path.
-    git(root, &args).is_some_and(|out| {
+    git(repo, &args).is_some_and(|out| {
         let fields: Vec<&str> = out.split_terminator('\0').collect();
         fields.len() == paths.len() * 3
             && fields
@@ -742,7 +1010,15 @@ fn names_branch(subject: &str, branch: &str) -> bool {
 /// hold a project of its own, about which the checkout says nothing.
 pub fn is_tracked(guard: &Guard, project: &Path) -> bool {
     may_run(guard, project)
-        && git_bytes(project, &[], &["ls-files", "--", "."]).is_some_and(|o| !o.is_empty())
+        && git_bytes(
+            Repo {
+                guard,
+                dir: project,
+            },
+            &[],
+            &["ls-files", "--", "."],
+        )
+        .is_some_and(|o| !o.is_empty())
 }
 
 /// The files in a folder that git tracks, or that it neither tracks nor ignores: more than
@@ -776,7 +1052,11 @@ pub fn files_in(guard: &Guard, artifact: &Path) -> Option<GitFiles> {
         "--",
         name,
     ];
-    let files = git_bytes(project, &[], &list)?;
+    let repo = Repo {
+        guard,
+        dir: project,
+    };
+    let files = git_bytes(repo, &[], &list)?;
     let count = files.split(|b| *b == 0).filter(|f| !f.is_empty()).count();
     // Usually everything is ignored, and there is nothing more to ask.
     let changes = if count == 0 {
@@ -791,7 +1071,7 @@ pub fn files_in(guard: &Guard, artifact: &Path) -> Option<GitFiles> {
             "--",
             name,
         ];
-        git_bytes(project, &without_filters(project)?, &status)?
+        git_bytes(repo, &without_filters(repo)?, &status)?
     };
     // FNV-1a: `apply` may be another build than the one that made the plan.
     let fingerprint = files
@@ -1099,7 +1379,7 @@ pub(crate) mod tests {
     fn reads_where_a_checkout_was_pushed() {
         let d = repo("pushed");
         let found = || {
-            let p = pushed(&d, &inspect(open_guard(), &d)).unwrap();
+            let p = pushed(open_guard(), &d, &inspect(open_guard(), &d)).unwrap();
             let mut v: Vec<String> = p
                 .heads
                 .iter()
@@ -1109,7 +1389,7 @@ pub(crate) mod tests {
             (v, p.complete)
         };
         let all = |v: &[&str]| (v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), true);
-        assert!(pushed(&d, &inspect(open_guard(), &d)).is_none());
+        assert!(pushed(open_guard(), &d, &inspect(open_guard(), &d)).is_none());
         run(&d, &["remote", "add", "origin", "https://h.example/o/r"]);
         assert_eq!(found(), all(&["https://h.example/o/r topic"]));
 
@@ -1277,7 +1557,10 @@ pub(crate) mod tests {
         let object = d.join("target/commit");
         std::fs::write(&object, raw.replacen("\n\n", &format!("\n{sig}\n\n"), 1)).unwrap();
         let oid = git(
-            &d,
+            Repo {
+                guard: open_guard(),
+                dir: &d,
+            },
             &[
                 "hash-object",
                 "-t",
@@ -1337,6 +1620,104 @@ pub(crate) mod tests {
         std::fs::write(d.join("b.txt"), "two").unwrap();
         assert_eq!(inspect(open_guard(), &d).state, MergeState::Dirty);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn reads_config_files_as_git_does() {
+        let d = std::env::temp_dir().join(format!("ds-git-config-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("config");
+        let text = "# c [x]\n[core] excludesFile = \"~/a b\"/c  ; no\n\tworktree=../x\\\n y \n\
+                    [includeIf \"gitdir:~/w \\\"q\\\\/\"]\r\n  PATH = \"p#1\" # no\r\n\
+                    [Include]path=a\\tb\n\tflag\n[a.B \"C\"]\n k = \"  s \"  t  ";
+        std::fs::write(&file, text).unwrap();
+        // Section, subsection, key, value; `git config --list` says the same.
+        let expected = [
+            ("core", "", "excludesfile", "~/a b/c"),
+            ("core", "", "worktree", "../x y"),
+            ("includeif", "gitdir:~/w \"q\\/", "path", "p#1"),
+            ("include", "", "path", "a\tb"),
+            ("include", "", "flag", ""),
+            ("a.b", "C", "k", "  s   t"),
+        ];
+        let got = config_entries(text).unwrap();
+        let got: Vec<_> = got
+            .iter()
+            .map(|e| {
+                (
+                    e.section.as_str(),
+                    e.subsection.as_str(),
+                    e.key.as_str(),
+                    e.value.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(got, expected);
+        let out = Command::new("git")
+            .args(["config", "--no-includes", "--null", "--list", "--file"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let theirs = String::from_utf8(out.stdout).unwrap();
+        let ours = expected.map(|(section, sub, key, value)| {
+            let dot = if sub.is_empty() { "" } else { "." };
+            let value = if key == "flag" {
+                String::new()
+            } else {
+                format!("\n{value}")
+            };
+            format!("{section}{dot}{sub}.{key}{value}\0")
+        });
+        assert_eq!(theirs, ours.concat());
+        for invalid in [
+            "[core",
+            "[core]\nx = \"a\n",
+            "[core]\nx = \\q\n",
+            "[core]\n= 1\n",
+            "?",
+        ] {
+            assert_eq!(config_entries(invalid), None, "{invalid}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn conditions_for_other_checkouts() {
+        let guard = Guard::new(crate::guard::Os::MacOs, Path::new("/Users/me"), &[], false);
+        let settings = Settings {
+            guard: &guard,
+            root: Path::new("/Users/me/code/a"),
+            git_dirs: vec!["/Users/me/code/a/.git".into()],
+        };
+        for (condition, elsewhere) in [
+            ("gitdir:~/work/", true),
+            ("gitdir:~/work/**", true),
+            ("gitdir/i:~/Documents/", true),
+            ("gitdir:/Users/me/work", true),
+            ("gitdir:~/code/a-b/", true),
+            ("gitdir:~/code/", false),
+            ("gitdir:~/CODE/", false),
+            ("gitdir:~/", false),
+            ("gitdir:/", false),
+            ("gitdir:/System/Volumes/Data/Users/me/code/", false),
+            ("gitdir:~/code/a/.git", false),
+            // Not certain.
+            ("gitdir:work/", false),
+            ("gitdir:./work/", false),
+            ("gitdir:~/w*/", false),
+            ("gitdir:~/work/../code/", false),
+            ("gitdir:~you/work/", false),
+            ("onbranch:main", false),
+            ("hasconfig:remote.*.url:https://x/**", false),
+            ("GITDIR:~/work/", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                settings.is_for_elsewhere(condition),
+                elsewhere,
+                "{condition}"
+            );
+        }
     }
 
     #[test]

@@ -142,11 +142,7 @@ fn call(name: &str, args: Value, allow_apply: bool) -> Result<Value> {
                 return Ok(json!({
                     "applied": false,
                     "reason": "apply is disabled for agents on this server",
-                    "command_for_human": format!(
-                        "disk-sweep apply --plan {} --yes{}",
-                        sweep_core::platform::shell_quote(&file),
-                        if include_protected { " --include-protected" } else { "" }
-                    ),
+                    "command_for_human": ops::apply_command(p, &file, include_protected),
                 }));
             }
             let dry = args
