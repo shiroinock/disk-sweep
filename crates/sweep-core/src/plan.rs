@@ -2,6 +2,7 @@ use crate::model::{Action, Candidate, CandidateStatus, LoginRisk};
 use crate::outlook::{self, Verdict};
 use crate::projects::{self, Basis, ProjectArtifact};
 use crate::rules::Evaluation;
+use crate::scan::{is_link, measure, Links};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::MetadataExt;
@@ -201,6 +202,8 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
         dry_run,
         ..Default::default()
     };
+    // Files with several links in what was removed, as they were before.
+    let mut unlinked = Links::new();
     for item in &plan.items {
         let skip = |rep: &mut ApplyReport, reason: String| {
             rep.skipped.push(Skipped {
@@ -217,10 +220,11 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
             );
             continue;
         }
-        let artifact = if is_project(&item.rule_id) {
-            projects::revalidate(&item.path, &item.rule_id, item.basis.as_ref())
+        let (artifact, links) = if is_project(&item.rule_id) {
+            let basis = item.basis.as_ref();
+            projects::revalidate(&item.path, &item.rule_id, basis, Some(&unlinked)).unzip()
         } else {
-            None
+            (None, None)
         };
         let live_c = match &artifact {
             Some(a) => Some(&a.candidate),
@@ -240,6 +244,22 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
         }
         if let Some(why) = changed(item, c, artifact.as_ref(), plan.created_unix) {
             skip(&mut rep, why);
+            continue;
+        }
+        let (other_filesystem, links) = match (&artifact, links) {
+            (Some(a), Some(links)) => (a.other_filesystem, links),
+            // `live` can be from long ago.
+            _ => {
+                let m = measure(&item.path);
+                (m.other_filesystem, m.links)
+            }
+        };
+        if other_filesystem {
+            skip(&mut rep, outlook::OTHER_FILESYSTEM.into());
+            continue;
+        }
+        if is_link(&item.path) {
+            skip(&mut rep, outlook::IS_LINK.into());
             continue;
         }
         match std::fs::symlink_metadata(&item.path) {
@@ -264,6 +284,9 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
                 bytes: c.bytes,
             });
             continue;
+        }
+        for (file, changed) in links {
+            unlinked.entry(file).or_insert(changed);
         }
         let res = match item.action {
             Action::Delete => remove(&item.path),
@@ -623,6 +646,124 @@ mod tests {
             assert_eq!(reason(&make_plan(&eval, &by_rule, &[]), &eval), None);
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn apply_never_follows_a_link() {
+        let d = std::env::temp_dir().join(format!("ds-test-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("live")).unwrap();
+        std::fs::write(d.join("live/f"), "x").unwrap();
+        std::fs::create_dir(d.join("cache")).unwrap();
+        let eval = Evaluation {
+            candidates: vec![cand(
+                &d.join("cache"),
+                LoginRisk::None,
+                CandidateStatus::Ready,
+            )],
+            protected: vec![],
+        };
+        let by_path = Selection {
+            paths: vec![d.join("cache")],
+            ..Default::default()
+        };
+        let mut plans = [&Selection::default(), &by_path].map(|s| make_plan(&eval, s, &[]));
+        std::fs::remove_dir(d.join("cache")).unwrap();
+        std::os::unix::fs::symlink(d.join("live"), d.join("cache")).unwrap();
+        for p in &mut plans {
+            // The inode of the directory can be given to the link.
+            let m = std::fs::symlink_metadata(d.join("cache")).unwrap();
+            (p.items[0].dev, p.items[0].ino) = (m.dev(), m.ino());
+            for dry_run in [true, false] {
+                let rep = apply(p, &eval, &[], dry_run);
+                assert!(rep.removed.is_empty());
+                assert_eq!(rep.skipped[0].reason, outlook::IS_LINK);
+            }
+        }
+        assert!(d.join("live/f").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn apply_leaves_other_file_systems_alone() {
+        use crate::scan::tests::{with_mount_inside, Mounted};
+        let eval = |path: &Path| Evaluation {
+            candidates: vec![cand(path, LoginRisk::None, CandidateStatus::Ready)],
+            protected: vec![],
+        };
+        // Only a dry run.
+        if let Some(p) = with_mount_inside() {
+            let live = eval(p);
+            let plan = make_plan(&live, &Selection::default(), &[]);
+            assert_eq!(reason(&plan, &live).unwrap(), outlook::OTHER_FILESYSTEM);
+        }
+
+        let d = pushed_repo("mounted");
+        let cache = d.join("cache");
+        std::fs::create_dir_all(cache.join("part")).unwrap();
+        std::fs::create_dir(d.join("target/part")).unwrap();
+        let live = eval(&cache);
+        let cache_plan = make_plan(&live, &Selection::default(), &[]);
+        let (named, named_live) = planned(&d, true);
+        for (part, plan, live) in [
+            (cache.join("part"), &cache_plan, &live),
+            (d.join("target/part"), &named, &named_live),
+        ] {
+            let Some(_mounted) = Mounted::on(&part) else {
+                continue;
+            };
+            std::fs::write(part.join("f"), "x").unwrap();
+            let rep = apply(plan, live, &[], false);
+            assert_eq!(rep.skipped[0].reason, outlook::OTHER_FILESYSTEM);
+            assert!(part.join("f").exists());
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn removing_one_link_is_no_use_of_the_others() {
+        use crate::git::tests::merge_topic;
+        let [a, b, c] = ["links-a", "links-b", "links-c"].map(|tag| {
+            let d = pushed_repo(tag);
+            merge_topic(&d);
+            d
+        });
+        let file = |d: &Path| d.join("target/shared");
+        std::fs::write(file(&a), "x").unwrap();
+        for d in [&b, &c] {
+            std::fs::hard_link(file(&a), file(d)).unwrap();
+        }
+        let joined = |a_named: bool| {
+            let (mut plan, mut live) = planned(&a, a_named);
+            for d in [&b, &c] {
+                let (p, l) = planned(d, false);
+                plan.items.extend(p.items);
+                live.candidates.extend(l.candidates);
+            }
+            (plan, live)
+        };
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        // Linked once more after the plan, as an install from a shared store does. Removing
+        // the named one first does not hide that.
+        let (plan, live) = joined(true);
+        wait();
+        std::fs::hard_link(file(&b), b.join("target/new")).unwrap();
+        let rep = apply(&plan, &live, &[], false);
+        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+        assert_eq!(rep.skipped.len(), 2);
+        assert!(rep.skipped[0].reason.contains("was used after"));
+
+        std::fs::create_dir(a.join("target")).unwrap();
+        std::fs::hard_link(file(&b), file(&a)).unwrap();
+        let (plan, live) = joined(false);
+        wait();
+        let rep = apply(&plan, &live, &[], false);
+        assert_eq!(rep.removed.len(), 3, "{rep:?}");
+        for d in [&a, &b, &c] {
+            assert!(!d.join("target").exists());
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[test]

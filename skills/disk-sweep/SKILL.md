@@ -28,7 +28,7 @@ description: Free disk space safely with the disk-sweep CLI. Use when the user a
 3. **List candidates.** `disk-sweep candidates --human` (add `--all-users` under sudo for every account).
    For code folders: `disk-sweep projects ~/code --min-idle-days 30`.
    For git worktrees, prefer `--merged-only` over age: it lists only clean checkouts whose branch was merged (run `git fetch` first; squash merges are not recognised). To plan them: `disk-sweep plan --projects ~/code --project-merged-only --rule project:rust:target`.
-   If the human wants archived repositories or finished pull requests taken into account, add `--ask-host` (`--project-ask-host` for `plan`). It uses the network and their `gh` sign-in, so only when they asked for it, and asks only github.com and hosts `gh` is signed in to. `unknown` means unknown: do not present it as safe.
+   If the human wants archived repositories or finished pull requests taken into account, add `--ask-host` (`--project-ask-host` for `plan`). It uses the network and their `gh` sign-in, so only when they asked for it, and asks only github.com. `unknown` means unknown: do not present it as safe.
 4. **Decide with the human.** Start from each item's `outlook`: `verdict` is `keep` (still useful), `delete` (finished or unused) or `ask` (only the human can tell). Pass on `why` and `if_deleted`.
    `local_folders` from `projects` are old folders without a remote: the human's own data, possibly the only copy. Show them, never delete them yourself.
    Then explain each group in plain words:
@@ -40,7 +40,7 @@ description: Free disk space safely with the disk-sweep CLI. Use when the user a
 5. **Plan.** `disk-sweep plan --rule <id> ... [--path <p> ...] [--projects <root>]`
    Default selection is every ready, regenerable, sign-in-safe candidate with the verdict `delete`; `excluded` says why others were left out. A `project:...` rule only narrows the choice; to take a project folder that is `ask` or `keep`, the human has to name it, then use `--path`. The result has `paths`, `total` and `apply_command`.
 6. **Apply.** Show the plan list and total, get a clear yes, then either run `apply_command`, or, if it starts with `sudo`, give it to the human to run.
-   `disk-sweep apply --plan <file>` without `--yes` is a dry run. Apply works out each outlook again and skips anything that is no longer `delete`, or that was used or gained work since. Pass on the reasons in `skipped`; if the human still wants it gone, plan it again.
+   `disk-sweep apply --plan <file>` without `--yes` is a dry run. Apply works out each outlook again and skips anything that is no longer `delete`, or that was used or gained work since. It never deletes a location that is a symbolic link or has another file system mounted inside. Pass on the reasons in `skipped`; if the human still wants it gone, plan it again.
 7. **Report** `summary.free_before` / `free_after` and anything in `skipped`.
 
 ## MCP

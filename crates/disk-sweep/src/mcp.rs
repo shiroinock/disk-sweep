@@ -17,7 +17,7 @@ Each has an `outlook`: `verdict` (`keep`, `delete`, or `ask` when only the human
 4) show the plan to the human. Deletion is permanent. Never ask for passwords: when a path needs admin rights, give the human the suggested command to run themselves. \
 Items with login_risk other than `none`, or `regenerable: false` (VM images, simulator data), need an explicit human decision.";
 
-const ASK_HOST: &str = "Ask each repository's host (e.g. GitHub), through the gh command, whether the repository is archived and whether the branch's pull request is open, merged or closed. Uses the network and the human's gh sign-in: set it only when the human asked for it. Only github.com and hosts gh is signed in to are asked. Without an answer the result is `unknown`.";
+const ASK_HOST: &str = "Ask github.com, through the gh command, whether each repository is archived and whether the branch's pull request is open, merged or closed. Uses the network and the human's gh sign-in: set it only when the human asked for it. Other hosts are never asked. Without an answer the result is `unknown`.";
 
 fn schema(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })

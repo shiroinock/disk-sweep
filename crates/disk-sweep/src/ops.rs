@@ -190,7 +190,7 @@ pub struct ProjectArgs {
     pub max_depth: Option<usize>,
     pub min_idle_days: Option<u64>,
     pub merged_only: bool,
-    /// Query the hosts of the repositories with `gh`. Only when the human asked for it.
+    /// Query github.com about the repositories with `gh`. Only when the human asked for it.
     pub ask_host: bool,
     pub min_mb: Option<u64>,
 }
@@ -280,7 +280,7 @@ pub struct PlanArgs {
     /// not age first.
     pub project_min_idle_days: Option<u64>,
     pub project_merged_only: bool,
-    /// Query the hosts of the repositories with `gh`. Only when the human asked for it.
+    /// Query github.com about the repositories with `gh`. Only when the human asked for it.
     pub project_ask_host: bool,
     pub out: Option<PathBuf>,
 }
@@ -310,9 +310,12 @@ pub fn make_plan(p: &dyn Platform, a: &PlanArgs) -> Result<Value> {
     let mut excluded = Vec::new();
     let mut bases = HashMap::new();
     for root in &a.project_roots {
-        // Do not ask about what cannot be in the plan anyway.
-        let mut found: Vec<_> = projects::find(root, 6, min_idle_days)
+        // Do not ask about what cannot be in the plan anyway. What was named need not be old.
+        let mut found: Vec<_> = projects::find(root, 6, 0)
             .into_iter()
+            .filter(|x| {
+                x.idle_days >= min_idle_days || a.selection.paths.contains(&x.candidate.path)
+            })
             .filter(|x| plan::eligible(&x.candidate, &a.selection))
             .collect();
         projects::judge(&mut found, stale_days, gh.as_ref());
@@ -585,10 +588,9 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    #[test]
-    fn listing_recent_projects_does_not_plan_them() {
-        let d = std::env::temp_dir().join(format!("ds-ops-idle-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+    /// A clean and pushed Rust project in `d/code`, used just now.
+    fn recent_project(d: &Path) -> PathBuf {
+        let _ = std::fs::remove_dir_all(d);
         let project = d.join("code/a");
         std::fs::create_dir_all(project.join("target/debug")).unwrap();
         std::fs::write(project.join("Cargo.toml"), "").unwrap();
@@ -612,6 +614,46 @@ mod tests {
                 .unwrap();
             assert!(ok.success(), "{args}");
         }
+        project
+    }
+
+    #[test]
+    fn a_named_project_need_not_be_old() {
+        let d = std::env::temp_dir().join(format!("ds-ops-named-{}", std::process::id()));
+        let target = recent_project(&d).join("target");
+        for (project_min_idle_days, paths, items) in [
+            (None, vec![target.clone()], 1),
+            (Some(90), vec![target.clone()], 1),
+            (None, vec![d.join("code/b/target")], 0),
+            (None, vec![], 0),
+        ] {
+            let plan = make_plan(
+                &platform::GenericPlatform,
+                &PlanArgs {
+                    target: TargetArgs {
+                        homes: vec![d.join("home")],
+                        ..Default::default()
+                    },
+                    selection: Selection {
+                        paths,
+                        ..Default::default()
+                    },
+                    project_roots: vec![d.join("code")],
+                    project_min_idle_days,
+                    out: Some(d.join("plan.json")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(plan["items"], items, "{plan}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn listing_recent_projects_does_not_plan_them() {
+        let d = std::env::temp_dir().join(format!("ds-ops-idle-{}", std::process::id()));
+        recent_project(&d);
         let listed = projects(&ProjectArgs {
             root: Some(d.join("code")),
             min_idle_days: Some(0),

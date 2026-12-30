@@ -3,10 +3,10 @@ use crate::model::{DenyReason, ScanNode, ScanReport, Unmeasured};
 use crate::platform::{Changes, Platform};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -72,13 +72,20 @@ struct Ctx<'a> {
     dev: u64,
     old: Option<&'a Index>,
     strategy: Strategy,
-    seen_inodes: Mutex<HashSet<(u64, u64)>>,
+    seen_inodes: Mutex<Links>,
+    /// See [`measure_since`].
+    before: Option<&'a Links>,
+    /// Another file system was met inside, and left out.
+    other_filesystem: AtomicBool,
     updates: Mutex<HashMap<PathBuf, DirRec>>,
     reused: AtomicU64,
     rescanned: AtomicU64,
     /// Newest file times, for [`measure`].
     times: Option<Times>,
 }
+
+/// Files with several links, by device and inode, and when their status last changed.
+pub type Links = HashMap<(u64, u64), i64>;
 
 #[derive(Default)]
 struct Times {
@@ -181,7 +188,9 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
         dev,
         old: old.as_ref(),
         strategy,
-        seen_inodes: Mutex::new(HashSet::new()),
+        seen_inodes: Mutex::default(),
+        before: None,
+        other_filesystem: AtomicBool::new(false),
         updates: Mutex::new(HashMap::new()),
         reused: AtomicU64::new(0),
         rescanned: AtomicU64::new(0),
@@ -366,19 +375,16 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
     };
     let own = meta.blocks() * 512;
     if !meta.is_dir() {
+        let id = (meta.dev(), meta.ino());
+        let ctime = ctx.before.and_then(|b| b.get(&id).copied());
+        let ctime = ctime.unwrap_or(meta.ctime());
         // Directories do not count: listing them, as a scan does, updates their access time.
         if let Some(t) = &ctx.times {
-            let used = meta.mtime().max(meta.ctime()).max(meta.atime());
+            let used = meta.mtime().max(ctime).max(meta.atime());
             t.used.fetch_max(used, Ordering::Relaxed);
             t.modified.fetch_max(meta.mtime(), Ordering::Relaxed);
         }
-        if meta.nlink() > 1
-            && !ctx
-                .seen_inodes
-                .lock()
-                .unwrap()
-                .insert((meta.dev(), meta.ino()))
-        {
+        if meta.nlink() > 1 && !ctx.seen_inodes.lock().unwrap().insert(id, ctime).is_none() {
             return Walked {
                 node: leaf(path, 0, 0),
                 top_files: vec![],
@@ -397,6 +403,7 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
         };
     }
     if ctx.opts.one_filesystem && meta.dev() != ctx.dev {
+        ctx.other_filesystem.store(true, Ordering::Relaxed);
         return Walked {
             node: leaf(path, 0, 0),
             top_files: vec![],
@@ -538,6 +545,10 @@ pub struct Measured {
     pub bytes: u64,
     /// Set when part of it could not be read, so the rest may be incomplete.
     pub denied: Option<DenyReason>,
+    /// Another file system is mounted inside. It was not measured, but deleting would empty it.
+    pub other_filesystem: bool,
+    /// Its files that have several links.
+    pub links: Links,
     /// When any file was last read, written or linked. File systems mounted with `noatime`
     /// do not record reads.
     pub last_used: Option<i64>,
@@ -547,6 +558,12 @@ pub struct Measured {
 
 /// Totals only, no children, no index.
 pub fn measure(path: &Path) -> Measured {
+    measure_since(path, None)
+}
+
+/// Like [`measure`], after files with several links lost some of them to a removal of our own.
+/// That is no use of the rest, so for those in `before` the status change noted there counts.
+pub fn measure_since(path: &Path, before: Option<&Links>) -> Measured {
     let opts = ScanOptions {
         depth: 0,
         top: 0,
@@ -563,7 +580,9 @@ pub fn measure(path: &Path) -> Measured {
         dev,
         old: None,
         strategy: Strategy::Fresh,
-        seen_inodes: Mutex::new(HashSet::new()),
+        seen_inodes: Mutex::default(),
+        before,
+        other_filesystem: AtomicBool::new(false),
         updates: Mutex::new(HashMap::new()),
         reused: AtomicU64::new(0),
         rescanned: AtomicU64::new(0),
@@ -575,9 +594,17 @@ pub fn measure(path: &Path) -> Measured {
     Measured {
         bytes: w.node.bytes,
         denied: w.denied.first().map(|(_, r)| *r),
+        other_filesystem: ctx.other_filesystem.into_inner(),
+        links: ctx.seen_inodes.into_inner().unwrap(),
         last_used: known(times.used),
         last_modified: known(times.modified),
     }
+}
+
+/// Whether `path` itself is a symbolic link, also when it is written with a slash at the end.
+pub fn is_link(path: &Path) -> bool {
+    let plain: PathBuf = path.components().collect();
+    std::fs::symlink_metadata(plain).is_ok_and(|m| m.is_symlink())
 }
 
 /// Whole days between a file time and now. Times in the future count as now.
@@ -586,7 +613,7 @@ pub fn days_since(unix: i64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::platform::GenericPlatform;
     use std::time::Duration;
@@ -601,6 +628,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Another file system mounted on a directory until this is dropped.
+    pub(crate) struct Mounted(PathBuf);
+
+    impl Mounted {
+        /// `None` where that is not allowed: it takes root on Linux.
+        pub(crate) fn on(dir: &Path) -> Option<Self> {
+            let mount = |cmd: &str, args: &[&str]| {
+                let mut c = std::process::Command::new(cmd);
+                c.args(args).arg(dir).stderr(std::process::Stdio::null());
+                c.status().is_ok_and(|s| s.success())
+            };
+            (cfg!(target_os = "linux") && mount("mount", &["-t", "tmpfs", "tmpfs"]))
+                .then(|| Self(dir.into()))
+        }
+    }
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("umount").arg(&self.0).status();
+        }
+    }
+
+    /// A directory that always has another file system inside, if this machine has one.
+    pub(crate) fn with_mount_inside() -> Option<&'static Path> {
+        let dev = |p: &str| std::fs::symlink_metadata(p).map(|m| m.dev()).ok();
+        (dev("/dev/shm")? != dev("/dev")?).then_some(Path::new("/dev"))
+    }
+
+    #[test]
+    fn measure_notices_other_file_systems() {
+        let d = tmp("mounts");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        assert!(!measure(&d).other_filesystem);
+        if let Some(_mounted) = Mounted::on(&d.join("a/b")) {
+            std::fs::write(d.join("a/b/f"), "").unwrap();
+            assert!(measure(&d).other_filesystem);
+            // Being one is fine.
+            assert!(!measure(&d.join("a/b")).other_filesystem);
+        }
+        if let Some(p) = with_mount_inside() {
+            assert!(measure(p).other_filesystem);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn links_are_recognised_however_they_are_written() {
+        let d = tmp("is-link");
+        std::os::unix::fs::symlink(&d, d.join("l")).unwrap();
+        assert!(is_link(&d.join("l")) && is_link(&d.join("l/")) && is_link(&d.join("l/.")));
+        assert!(!is_link(&d) && !is_link(&d.join("l/l/..")) && !is_link(&d.join("none")));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

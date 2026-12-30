@@ -7,7 +7,7 @@ use crate::host::{Gh, HostInfo};
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
 use crate::outlook::{self, Outlook, ProjectFacts};
 use crate::platform::running_executables;
-use crate::scan::{days_since, measure};
+use crate::scan::{days_since, measure, measure_since, Links};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -111,6 +111,9 @@ pub struct ProjectArtifact {
     /// Part of the artifact or of the project could not be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
+    /// Another file system is mounted inside the artifact. `apply` never deletes that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_filesystem: bool,
     /// State of the checkout. Filled in by [`judge`]; `None` outside git.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<GitInfo>,
@@ -301,15 +304,22 @@ fn status(artifact: &Path, running: Option<&[PathBuf]>) -> CandidateStatus {
 }
 
 /// Everything but the status: check for users last, since measuring the size can take long
-/// enough for one to start.
-fn describe(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -> ProjectArtifact {
-    let m = measure(artifact);
+/// enough for one to start. `before`: see [`measure_since`]. Also returns the files with
+/// several links.
+fn describe(
+    project: &Path,
+    t: &ProjectType,
+    artifact: &Path,
+    home: &Path,
+    before: Option<&Links>,
+) -> (ProjectArtifact, Links) {
+    let m = measure_since(artifact, before);
     let idle_days = days_since(newest_mtime(project, t.artifacts));
     let name = artifact
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    ProjectArtifact {
+    let a = ProjectArtifact {
         candidate: Candidate {
             rule_id: format!("project:{}:{}", t.id, name),
             title: format!("{} build output `{}`", t.id, name),
@@ -330,9 +340,11 @@ fn describe(project: &Path, t: &ProjectType, artifact: &Path, home: &Path) -> Pr
         artifact_unused_days: m.last_used.map(days_since),
         last_used: m.last_used,
         unreadable: m.denied.is_some() || std::fs::read_dir(project).is_err(),
+        other_filesystem: m.other_filesystem,
         git: None,
         host: None,
-    }
+    };
+    (a, m.links)
 }
 
 /// Find build artifacts under `root`. `min_idle_days` filters out projects touched recently.
@@ -343,7 +355,7 @@ pub fn find(root: &Path, max_depth: usize, min_idle_days: u64) -> Vec<ProjectArt
     let mut v: Vec<ProjectArtifact> = raw
         .par_iter()
         .map(|(proj, t, art)| {
-            let mut a = describe(proj, t, art, root);
+            let (mut a, _) = describe(proj, t, art, root, None);
             a.candidate.status = status(art, Some(&running));
             a
         })
@@ -389,7 +401,11 @@ fn judge_with(
         let facts = ProjectFacts {
             unused_days: a.idle_days.min(a.artifact_unused_days.unwrap_or(u64::MAX)),
             stale_days,
-            unreadable: a.unreadable,
+            unmeasured: if a.other_filesystem {
+                Some(outlook::OTHER_FILESYSTEM)
+            } else {
+                a.unreadable.then_some(outlook::UNREADABLE)
+            },
             git: a.git.as_ref(),
             host: a.host.as_ref(),
         };
@@ -510,7 +526,13 @@ pub fn split_merged(v: Vec<ProjectArtifact>) -> (Vec<ProjectArtifact>, Vec<Proje
 
 /// Look at one artifact again, right before deleting it. The host is not asked again: what it
 /// said for the plan counts as long as the same commit and branch are checked out.
-pub fn revalidate(path: &Path, rule_id: &str, basis: Option<&Basis>) -> Option<ProjectArtifact> {
+/// `before`: see [`measure_since`]. Also returns the artifact's files with several links.
+pub fn revalidate(
+    path: &Path,
+    rule_id: &str,
+    basis: Option<&Basis>,
+    before: Option<&Links>,
+) -> Option<(ProjectArtifact, Links)> {
     let project = path.parent()?;
     let name = path.file_name()?.to_string_lossy().into_owned();
     detect(project)
@@ -519,7 +541,8 @@ pub fn revalidate(path: &Path, rule_id: &str, basis: Option<&Basis>) -> Option<P
             t.artifacts.contains(&name.as_str()) && rule_id == format!("project:{}:{}", t.id, name)
         })
         .map(|t| {
-            let mut a = [describe(project, t, path, project)];
+            let (a, links) = describe(project, t, path, project, before);
+            let mut a = [a];
             let stale_days = basis.map_or(outlook::STALE_DAYS, |b| b.stale_days);
             judge_with(&mut a, stale_days, &|_, now| {
                 let basis = basis?;
@@ -534,7 +557,7 @@ pub fn revalidate(path: &Path, rule_id: &str, basis: Option<&Basis>) -> Option<P
             let [mut a] = a;
             // Last, because the history takes a while to read.
             a.candidate.status = status(path, None);
-            a
+            (a, links)
         })
 }
 
@@ -556,8 +579,8 @@ mod tests {
         let mut ids: Vec<_> = found.iter().map(|a| a.candidate.rule_id.clone()).collect();
         ids.sort();
         assert_eq!(ids, ["project:node:node_modules", "project:rust:target"]);
-        assert!(revalidate(&d.join("a/target"), "project:rust:target", None).is_some());
-        assert!(revalidate(&d.join("c/target"), "project:rust:target", None).is_none());
+        assert!(revalidate(&d.join("a/target"), "project:rust:target", None, None).is_some());
+        assert!(revalidate(&d.join("c/target"), "project:rust:target", None, None).is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
