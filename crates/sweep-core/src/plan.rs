@@ -2,7 +2,7 @@ use crate::model::{Action, Candidate, CandidateStatus, LoginRisk};
 use crate::outlook::{self, Verdict};
 use crate::projects::{self, Basis, ProjectArtifact};
 use crate::rules::Evaluation;
-use crate::scan::{is_link, measure, Links};
+use crate::scan::{is_link, measure, Removals};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::MetadataExt;
@@ -183,8 +183,13 @@ fn changed(
 ) -> Option<String> {
     let basis = item.basis.as_ref();
     if item.by_path {
-        let work = outlook::new_work(basis.and_then(|b| b.git.as_ref()), artifact?.git.as_ref())?;
-        return Some(format!("checkout {work}"));
+        let artifact = artifact?;
+        let work = outlook::new_work(basis.and_then(|b| b.git.as_ref()), artifact.git.as_ref());
+        let files = || {
+            let then = basis.and_then(|b| b.git_files.as_ref());
+            outlook::new_files(then, artifact.git_files.as_ref()).map(str::to_string)
+        };
+        return work.map(|w| format!("checkout {w}")).or_else(files);
     }
     // Caches can be chosen by their rule whatever the outlook says.
     if item.verdict.is_some_and(|v| v != Verdict::Delete) && !is_project(&item.rule_id) {
@@ -192,7 +197,12 @@ fn changed(
     }
     let used_since = artifact.is_some_and(|a| {
         let then = basis.map_or(Some(planned_unix as i64), |b| b.last_used);
-        a.last_used > then
+        // Things moved in keep their own times. Without a record, any time in the second of
+        // the plan is fine.
+        let dirs_then = basis
+            .and_then(|b| b.dirs_modified_ns)
+            .unwrap_or((planned_unix as i64 + 1) * 1_000_000_000 - 1);
+        a.last_used > then || a.dirs_modified_ns > Some(dirs_then)
     });
     outlook::no_longer_delete(now.outlook.as_ref(), used_since)
 }
@@ -202,8 +212,7 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
         dry_run,
         ..Default::default()
     };
-    // Files with several links in what was removed, as they were before.
-    let mut unlinked = Links::new();
+    let mut removals = Removals::default();
     for item in &plan.items {
         let skip = |rep: &mut ApplyReport, reason: String| {
             rep.skipped.push(Skipped {
@@ -222,7 +231,7 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
         }
         let (artifact, links) = if is_project(&item.rule_id) {
             let basis = item.basis.as_ref();
-            projects::revalidate(&item.path, &item.rule_id, basis, Some(&unlinked)).unzip()
+            projects::revalidate(&item.path, &item.rule_id, basis, Some(&removals)).unzip()
         } else {
             (None, None)
         };
@@ -258,6 +267,10 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
             skip(&mut rep, outlook::OTHER_FILESYSTEM.into());
             continue;
         }
+        if artifact.as_ref().is_some_and(|a| a.repository_inside) {
+            skip(&mut rep, outlook::REPOSITORY.into());
+            continue;
+        }
         if is_link(&item.path) {
             skip(&mut rep, outlook::IS_LINK.into());
             continue;
@@ -286,12 +299,15 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
             continue;
         }
         for (file, changed) in links {
-            unlinked.entry(file).or_insert(changed);
+            removals.links.entry(file).or_insert(changed);
         }
-        let res = match item.action {
-            Action::Delete => remove(&item.path),
-            Action::DeleteContents => remove_contents(&item.path, &live.protected),
-            Action::Keep => Ok(()),
+        let res = match (item.action, item.path.parent()) {
+            (Action::Delete, Some(dir)) => removals.removing_from(dir, || remove(&item.path)),
+            (Action::Delete, None) => remove(&item.path),
+            (Action::DeleteContents, _) => {
+                removals.removing_from(&item.path, || remove_contents(&item.path, &live.protected))
+            }
+            (Action::Keep, _) => Ok(()),
         };
         match res {
             Ok(()) => {
@@ -764,6 +780,143 @@ mod tests {
             assert!(!d.join("target").exists());
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    fn outlook_of(d: &Path) -> (Verdict, String) {
+        let o = judged(d).candidates.remove(0).outlook.unwrap();
+        (o.verdict, o.why)
+    }
+
+    #[test]
+    fn repositories_inside_are_left_alone() {
+        use crate::git::tests::merge_topic;
+        for as_file in [false, true] {
+            let d = pushed_repo(&format!("inner-{as_file}"));
+            merge_topic(&d);
+            assert_eq!(outlook_of(&d).0, Verdict::Delete);
+            let (plan, live) = planned(&d, false);
+            let (named, _) = planned(&d, true);
+            assert_eq!(reason(&named, &live), None);
+            let inner = d.join("target/_deps/lib");
+            std::fs::create_dir_all(&inner).unwrap();
+            std::fs::write(inner.join("edited.c"), "x").unwrap();
+            if as_file {
+                std::fs::write(inner.join(".git"), "gitdir: /elsewhere\n").unwrap();
+            } else {
+                std::fs::create_dir(inner.join(".git")).unwrap();
+            }
+            assert_eq!(outlook_of(&d), (Verdict::Ask, outlook::REPOSITORY.into()));
+            // Also when it was there already, and was named.
+            let (again, _) = planned(&d, true);
+            for p in [&plan, &named, &again] {
+                let rep = apply(p, &live, &[], false);
+                assert!(
+                    rep.skipped[0].reason.contains(outlook::REPOSITORY),
+                    "{rep:?}"
+                );
+            }
+            assert!(inner.join("edited.c").exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn tracked_files_inside_leave_it_to_the_human() {
+        use crate::git::tests::{merge_topic, run};
+        let d = pushed_repo("tracked-inside");
+        std::fs::write(d.join("target/notes.md"), "x").unwrap();
+        run(&d, &["add", "-f", "target/notes.md"]);
+        run(&d, &["commit", "-qm", "notes"]);
+        run(&d, &["update-ref", "refs/remotes/origin/topic", "topic"]);
+        merge_topic(&d);
+        assert_eq!(outlook_of(&d), (Verdict::Ask, outlook::GIT_FILES.into()));
+        // Named, knowing about it.
+        let (named, live) = planned(&d, true);
+        assert_eq!(reason(&named, &live), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn named_paths_stop_at_new_files_git_sees_inside() {
+        use crate::git::tests::run;
+        let d = pushed_repo("new-inside");
+        std::fs::write(d.join(".gitignore"), "target/*\n!target/src\n").unwrap();
+        std::fs::create_dir(d.join("target/src")).unwrap();
+        std::fs::write(d.join("target/src/old.rs"), "x").unwrap();
+        std::fs::write(d.join("target/src/tracked.rs"), "x").unwrap();
+        run(&d, &["add", "target/src/tracked.rs"]);
+        run(&d, &["commit", "-qm", "tracked"]);
+        // The checkout is dirty before the plan is made.
+        let (named, live) = planned(&d, true);
+        std::fs::write(d.join("target/debug/built"), "x").unwrap();
+        assert_eq!(reason(&named, &live), None);
+
+        std::fs::write(d.join("target/src/new.rs"), "x").unwrap();
+        let why = reason(&named, &live).unwrap();
+        assert!(why.contains("files inside"), "{why}");
+        std::fs::remove_file(d.join("target/src/new.rs")).unwrap();
+        assert_eq!(reason(&named, &live), None);
+
+        std::fs::write(d.join("target/src/tracked.rs"), "edited").unwrap();
+        let why = reason(&named, &live).unwrap();
+        assert!(why.contains("files inside"), "{why}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn folders_moved_in_count_as_a_change() {
+        use crate::git::tests::merge_topic;
+        let d = pushed_repo("moved-in");
+        merge_topic(&d);
+        let old = d.join(".git/old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("f"), "x").unwrap();
+        std::fs::write(d.join("target/f"), "x").unwrap();
+        let (plan, live) = planned(&d, false);
+        // An older plan without a record of the folders.
+        let mut unrecorded = plan.clone();
+        unrecorded.items[0].basis.as_mut().unwrap().dirs_modified_ns = None;
+        for p in [&plan, &unrecorded] {
+            assert_eq!(reason(p, &live), None);
+        }
+        let used = projects::find(&d, 2, 0)[0].last_used;
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::rename(&old, d.join("target/debug/old")).unwrap();
+        // The listing goes by files alone.
+        assert_eq!(projects::find(&d, 2, 0)[0].last_used, used);
+        for p in [&plan, &unrecorded] {
+            assert!(reason(p, &live).unwrap().contains("after the plan"));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn removing_something_inside_is_no_use_of_the_rest() {
+        use crate::git::tests::merge_topic;
+        let d = pushed_repo("own-change");
+        merge_topic(&d);
+        let inner = d.join("target/pkg/node_modules");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(d.join("target/pkg/package.json"), "{}").unwrap();
+        let (outer_plan, live) = planned(&d, false);
+        let mut found = projects::find(&d.join("target/pkg"), 1, 0);
+        projects::judge(&mut found, 0, None);
+        let eval = Evaluation {
+            candidates: vec![found.remove(0).candidate],
+            protected: vec![],
+        };
+        let sel = Selection {
+            paths: vec![inner.clone()],
+            ..Default::default()
+        };
+        let mut plan = make_plan(&eval, &sel, &[]);
+        assert_eq!(plan.items.len(), 1);
+        plan.items.extend(outer_plan.items);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let rep = apply(&plan, &live, &[], false);
+        assert_eq!(rep.removed.len(), 2, "{rep:?}");
+        assert!(!d.join("target").exists());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

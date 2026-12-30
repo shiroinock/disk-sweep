@@ -39,7 +39,7 @@ description: Free disk space safely with the disk-sweep CLI. Use when the user a
 5. **Plan.** `disk-sweep plan --rule <id> ... [--path <p> ...] [--projects <root>]`
    Default selection is every ready, regenerable, sign-in-safe candidate with the verdict `delete`; `excluded` says why others were left out. A `project:...` rule only narrows the choice; to take a project folder that is `ask` or `keep`, the human has to name it, then use `--path`. The result has `paths`, `total` and `apply_command`.
 6. **Apply.** Show the plan list and total, get a clear yes, then either run `apply_command`, or, if it starts with `sudo`, give it to the human to run.
-   `disk-sweep apply --plan <file>` without `--yes` is a dry run. Apply works out each outlook again and skips anything that is no longer `delete`, or that was used or gained work since. It never deletes a location that is a symbolic link or has another file system mounted inside. Pass on the reasons in `skipped`; if the human still wants it gone, plan it again.
+   `disk-sweep apply --plan <file>` without `--yes` is a dry run. Apply works out each outlook again and skips anything that is no longer `delete`, or that was used or gained work since. It never deletes a location that is a symbolic link or has another file system mounted inside, nor a build artifact with a git repository inside. Pass on the reasons in `skipped`; if the human still wants it gone, plan it again.
 7. **Report** `summary.free_before` / `free_after` and anything in `skipped`.
 
 ## MCP

@@ -71,9 +71,11 @@ struct Ctx<'a> {
     strategy: Strategy,
     seen_inodes: Mutex<Links>,
     /// See [`measure_since`].
-    before: Option<&'a Links>,
+    before: Option<&'a Removals>,
     /// Another file system was met inside, and left out.
     other_filesystem: AtomicBool,
+    /// Something called `.git` was met inside.
+    repository: AtomicBool,
     updates: Mutex<HashMap<PathBuf, DirRec>>,
     reused: AtomicU64,
     rescanned: AtomicU64,
@@ -84,10 +86,46 @@ struct Ctx<'a> {
 /// Files with several links, by device and inode, and when their status last changed.
 pub type Links = HashMap<(u64, u64), i64>;
 
+/// What removals of our own changed about things that are still there.
+#[derive(Default)]
+pub struct Removals {
+    /// Files with several links in what was removed, as they were before.
+    pub links: Links,
+    /// Directories something was removed from, by device and inode: the modification time
+    /// this left behind, and the one that counts instead.
+    dirs: HashMap<(u64, u64), (i64, i64)>,
+}
+
+impl Removals {
+    /// Modification time of a directory, unless that is from a removal of our own.
+    fn dir_mtime_ns(&self, meta: &std::fs::Metadata) -> i64 {
+        let now = mtime_ns(meta);
+        match self.dirs.get(&(meta.dev(), meta.ino())) {
+            Some((ours, before)) if *ours == now => *before,
+            _ => now,
+        }
+    }
+
+    /// Runs `remove`, which takes entries out of `dir`.
+    pub fn removing_from<T>(&mut self, dir: &Path, remove: impl FnOnce() -> T) -> T {
+        let before = std::fs::symlink_metadata(dir).map(|m| self.dir_mtime_ns(&m));
+        let result = remove();
+        if let (Ok(before), Ok(m)) = (before, std::fs::symlink_metadata(dir)) {
+            self.dirs.insert((m.dev(), m.ino()), (mtime_ns(&m), before));
+        }
+        result
+    }
+}
+
+fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
+    meta.mtime() * 1_000_000_000 + meta.mtime_nsec()
+}
+
 #[derive(Default)]
 struct Times {
     used: AtomicI64,
     modified: AtomicI64,
+    dirs_modified_ns: AtomicI64,
 }
 
 /// Entries directly inside one directory.
@@ -163,6 +201,7 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
         seen_inodes: Mutex::default(),
         before: None,
         other_filesystem: AtomicBool::new(false),
+        repository: AtomicBool::new(false),
         updates: Mutex::new(HashMap::new()),
         reused: AtomicU64::new(0),
         rescanned: AtomicU64::new(0),
@@ -327,6 +366,10 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
     let force_fresh = force_fresh
         || matches!(&ctx.strategy, Strategy::Journal(ch) if under_any(&ch.recursive, path));
 
+    // A directory, or a file in linked worktrees and submodules.
+    if path.file_name().is_some_and(|n| n == ".git") {
+        ctx.repository.store(true, Ordering::Relaxed);
+    }
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) => return denied(path, &e, 0),
@@ -334,7 +377,7 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
     let own = meta.blocks() * 512;
     if !meta.is_dir() {
         let id = (meta.dev(), meta.ino());
-        let ctime = ctx.before.and_then(|b| b.get(&id).copied());
+        let ctime = ctx.before.and_then(|b| b.links.get(&id).copied());
         let ctime = ctime.unwrap_or(meta.ctime());
         // Directories do not count: listing them, as a scan does, updates their access time.
         if let Some(t) = &ctx.times {
@@ -368,7 +411,11 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
             denied: vec![],
         };
     }
-    let mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
+    let mtime_ns = mtime_ns(&meta);
+    if let Some(t) = &ctx.times {
+        let modified = ctx.before.map_or(mtime_ns, |b| b.dir_mtime_ns(&meta));
+        t.dirs_modified_ns.fetch_max(modified, Ordering::Relaxed);
+    }
 
     // Can we trust the stored direct-file totals for this directory?
     let reuse_direct = !force_fresh
@@ -501,6 +548,8 @@ pub struct Measured {
     pub denied: Option<DenyReason>,
     /// Another file system is mounted inside. It was not measured, but deleting would empty it.
     pub other_filesystem: bool,
+    /// There is a git repository inside, or it is one.
+    pub repository: bool,
     /// Its files that have several links.
     pub links: Links,
     /// When any file was last read, written or linked. File systems mounted with `noatime`
@@ -508,6 +557,9 @@ pub struct Measured {
     pub last_used: Option<i64>,
     /// When the contents of any file last changed.
     pub last_modified: Option<i64>,
+    /// When entries were last added to, removed from or renamed in any directory, in
+    /// nanoseconds. Only for noticing changes: it is no sign of use.
+    pub dirs_modified_ns: Option<i64>,
 }
 
 /// Totals only, no children, no index.
@@ -515,9 +567,9 @@ pub fn measure(path: &Path) -> Measured {
     measure_since(path, None)
 }
 
-/// Like [`measure`], after files with several links lost some of them to a removal of our own.
-/// That is no use of the rest, so for those in `before` the status change noted there counts.
-pub fn measure_since(path: &Path, before: Option<&Links>) -> Measured {
+/// Like [`measure`], after removals of our own. Files that lost a link to them, and directories
+/// that lost an entry, were not used by that: the times noted in `before` count for those.
+pub fn measure_since(path: &Path, before: Option<&Removals>) -> Measured {
     let opts = ScanOptions {
         depth: 0,
         top: 0,
@@ -536,6 +588,7 @@ pub fn measure_since(path: &Path, before: Option<&Links>) -> Measured {
         seen_inodes: Mutex::default(),
         before,
         other_filesystem: AtomicBool::new(false),
+        repository: AtomicBool::new(false),
         updates: Mutex::new(HashMap::new()),
         reused: AtomicU64::new(0),
         rescanned: AtomicU64::new(0),
@@ -548,9 +601,11 @@ pub fn measure_since(path: &Path, before: Option<&Links>) -> Measured {
         bytes: w.node.bytes,
         denied: w.denied.first().map(|(_, r)| *r),
         other_filesystem: ctx.other_filesystem.into_inner(),
+        repository: ctx.repository.into_inner(),
         links: ctx.seen_inodes.into_inner().unwrap(),
         last_used: known(times.used),
         last_modified: known(times.modified),
+        dirs_modified_ns: known(times.dirs_modified_ns),
     }
 }
 
@@ -628,6 +683,35 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&d, d.join("l")).unwrap();
         assert!(is_link(&d.join("l")) && is_link(&d.join("l/")) && is_link(&d.join("l/.")));
         assert!(!is_link(&d) && !is_link(&d.join("l/l/..")) && !is_link(&d.join("none")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_our_own_removals_leave_directory_times_as_they_were() {
+        let d = tmp("own-removals");
+        for f in ["a", "b", "c"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut ours = Removals::default();
+        let time = |ours: &Removals| measure_since(&d, Some(ours)).dirs_modified_ns;
+        let before = time(&ours);
+        for f in ["a", "b"] {
+            wait();
+            ours.removing_from(&d, || std::fs::remove_file(d.join(f)))
+                .unwrap();
+            assert_eq!(time(&ours), before);
+            assert_ne!(measure(&d).dirs_modified_ns, before);
+        }
+        // Someone else, afterwards. A removal of our own does not hide that either.
+        wait();
+        std::fs::write(d.join("new"), "").unwrap();
+        let changed = time(&ours);
+        assert!(changed > before);
+        wait();
+        ours.removing_from(&d, || std::fs::remove_file(d.join("c")))
+            .unwrap();
+        assert_eq!(time(&ours), changed);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

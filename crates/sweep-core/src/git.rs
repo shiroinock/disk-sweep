@@ -618,6 +618,61 @@ pub fn is_tracked(project: &Path) -> bool {
     git_bytes(project, &[], &["ls-files", "--", "."]).is_some_and(|o| !o.is_empty())
 }
 
+/// The files in a folder that git tracks, or that it neither tracks nor ignores: more than
+/// build output. Only their number and a fingerprint, because there can be very many.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFiles {
+    count: usize,
+    /// Of their names, and of which of the tracked ones are changed.
+    fingerprint: u64,
+}
+
+impl GitFiles {
+    pub fn any(&self) -> bool {
+        self.count > 0
+    }
+}
+
+/// What the checkout around `artifact` knows about files in it. `None` if git cannot tell.
+pub fn files_in(artifact: &Path) -> Option<GitFiles> {
+    let project = artifact.parent()?;
+    let name = artifact.file_name()?.to_str()?;
+    let list = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        name,
+    ];
+    let files = git_bytes(project, &[], &list)?;
+    let count = files.split(|b| *b == 0).filter(|f| !f.is_empty()).count();
+    // Usually everything is ignored, and there is nothing more to ask.
+    let changes = if count == 0 {
+        Vec::new()
+    } else {
+        let status = [
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=dirty",
+            "--",
+            name,
+        ];
+        git_bytes(project, &without_filters(project)?, &status)?
+    };
+    // FNV-1a: `apply` may be another build than the one that made the plan.
+    let fingerprint = files
+        .iter()
+        .chain(&changes)
+        .fold(0xcbf2_9ce4_8422_2325, |h: u64, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    Some(GitFiles { count, fingerprint })
+}
+
 /// True only when `project` is positively known to be part of a merged checkout.
 pub fn is_merged(project: &Path) -> bool {
     checkout_root(project).is_some_and(|r| inspect(&r).state == MergeState::Merged)
