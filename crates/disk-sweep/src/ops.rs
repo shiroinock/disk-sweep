@@ -428,6 +428,10 @@ fn outlook_line(c: &Value) -> String {
 /// Compact text for humans; JSON stays the primary format.
 pub fn render_human(v: &Value) -> String {
     let mut s = String::new();
+    // `overview` says so at the top, `scan` at the root of its tree.
+    if v["incomplete"] == true || v["root"]["incomplete"] == true {
+        s.push_str("INCOMPLETE: time ran out, so the sizes below are lower bounds.\n");
+    }
     if let Some(sum) = v.get("summary") {
         s.push_str(&format!(
             "{}\n",
@@ -562,6 +566,24 @@ pub fn render_human(v: &Value) -> String {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn human_output_says_when_a_scan_was_cut_short() {
+        let d = std::env::temp_dir().join(format!("ds-ops-human-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (max_seconds, marked) in [(Some(0), true), (None, false)] {
+            let args = ScanArgs {
+                path: Some(d.clone()),
+                cache: Some("off".into()),
+                max_seconds,
+                ..Default::default()
+            };
+            let text = render_human(&scan(&platform::GenericPlatform, &args).unwrap());
+            assert_eq!(text.contains("INCOMPLETE"), marked, "{text}");
+        }
+        assert!(render_human(&json!({"incomplete": true})).contains("INCOMPLETE"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn listing_recent_projects_does_not_plan_them() {

@@ -104,6 +104,28 @@ struct Walked {
     denied: Vec<(PathBuf, DenyReason)>,
 }
 
+fn is_past(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// Collects `entries` until the deadline. Returns whether some may be missing.
+fn list<T>(entries: impl Iterator<Item = T>, deadline: Option<Instant>) -> (Vec<T>, bool) {
+    let mut out = Vec::new();
+    for e in entries {
+        out.push(e);
+        if is_past(deadline) {
+            return (out, true);
+        }
+    }
+    (out, false)
+}
+
+/// How long to wait for the change journal. Without it the scan can still go by directory
+/// times, so leave half of the time for that.
+fn journal_deadline(now: Instant, deadline: Option<Instant>) -> Option<Instant> {
+    deadline.map(|d| now + d.saturating_duration_since(now) / 2)
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -130,13 +152,15 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
     let strategy = match &old {
         None => Strategy::Fresh,
         Some(idx) => match (journal, idx.journal_token.as_deref()) {
-            (Some(j), Some(t)) => match j.changes_since(root, t) {
-                Some(ch) => Strategy::Journal(ch),
-                None => {
-                    note = Some("change journal unavailable for this interval; fell back to directory mtimes".into());
-                    Strategy::Mtime
+            (Some(j), Some(t)) => {
+                match j.changes_since(root, t, journal_deadline(Instant::now(), opts.deadline)) {
+                    Some(ch) => Strategy::Journal(ch),
+                    None => {
+                        note = Some("change journal unavailable for this interval; fell back to directory mtimes".into());
+                        Strategy::Mtime
+                    }
                 }
-            },
+            }
             _ => Strategy::Mtime,
         },
     };
@@ -172,16 +196,13 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
     } = ctx;
 
     let mut index_path = None;
-    // Directories that were not finished are not in `updates`. With a journal, what this scan
-    // did not reach is only right as of the old token, so keep the old index as it is.
-    let keep_old_index = w.node.incomplete && old.is_some() && token.is_some();
-    if opts.cache != CacheMode::Off && !keep_old_index {
+    // Records are only right together. A file with several links counts in the directory that
+    // was reached first; next to a record of that one, a scan of the others would count it
+    // again. So an incomplete scan leaves the old index, if any, as it is.
+    if opts.cache != CacheMode::Off && !w.node.incomplete {
         let mut dirs = old.map(|i| i.dirs).unwrap_or_default();
         dirs.extend(updates.into_inner().unwrap());
-        // Parents of finished directories may be missing in an incomplete index.
-        if !w.node.incomplete {
-            index::prune(&mut dirs, root);
-        }
+        index::prune(&mut dirs, root);
         let idx = Index {
             version: index::INDEX_VERSION,
             root: root.to_path_buf(),
@@ -307,7 +328,7 @@ fn node_from_index(
 }
 
 fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked {
-    if ctx.opts.deadline.is_some_and(|d| Instant::now() >= d) {
+    if is_past(ctx.opts.deadline) {
         let mut node = leaf(path, 0, 0);
         node.incomplete = true;
         return Walked {
@@ -420,18 +441,15 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
         }
     } else {
         ctx.rescanned.fetch_add(1, Ordering::Relaxed);
-        let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(path) {
-            Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
+        let entries = match std::fs::read_dir(path) {
+            Ok(rd) => rd.filter_map(|e| e.ok()),
             Err(e) => return denied(path, &e, own),
         };
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        for e in entries {
-            match e.file_type() {
-                Ok(t) if t.is_dir() => dirs.push(e.path()),
-                _ => files.push(e.path()),
-            }
-        }
+        let with_type = entries.map(|e| (e.file_type().is_ok_and(|t| t.is_dir()), e.path()));
+        let (entries, cut_short) = list(with_type, ctx.opts.deadline);
+        let (dirs, files): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(dir, _)| *dir);
+        let paths = |v: Vec<(bool, PathBuf)>| v.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let (dirs, files) = (paths(dirs), paths(files));
         let results: Vec<Walked> = files.par_iter().map(|p| walk(p, 0, ctx, true)).collect();
         let mut d = Direct {
             bytes: 0,
@@ -440,7 +458,7 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
             top_files: vec![],
             denied: vec![],
             subdirs: dirs,
-            incomplete: false,
+            incomplete: cut_short,
         };
         for r in results {
             d.bytes += r.node.bytes;
@@ -571,6 +589,12 @@ pub fn days_since(unix: i64) -> u64 {
 mod tests {
     use super::*;
     use crate::platform::GenericPlatform;
+    use std::time::Duration;
+
+    /// One for all tests, since they share the environment variable that names it.
+    fn test_cache() -> PathBuf {
+        std::env::temp_dir().join(format!("ds-scan-cache-{}", std::process::id()))
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ds-scan-{name}-{}", std::process::id()));
@@ -599,6 +623,93 @@ mod tests {
     }
 
     #[test]
+    fn listing_stops_at_the_deadline() {
+        let soon = Instant::now() + Duration::from_millis(50);
+        // A folder without an end.
+        let (some, cut_short) = list(std::iter::repeat(0), Some(soon));
+        assert!(cut_short && !some.is_empty());
+        assert_eq!(list(0..3, None), (vec![0, 1, 2], false));
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(list(0..3, Some(later)), (vec![0, 1, 2], false));
+    }
+
+    #[test]
+    fn waits_for_the_journal_half_of_the_time() {
+        let now = Instant::now();
+        let after = |s| now + Duration::from_secs(s);
+        assert_eq!(journal_deadline(now, None), None);
+        assert_eq!(journal_deadline(now, Some(after(60))), Some(after(30)));
+        assert_eq!(journal_deadline(after(9), Some(now)), Some(after(9)));
+    }
+
+    /// A journal whose history does not come before the deadline.
+    struct SlowJournal(Mutex<Vec<Option<Instant>>>);
+    impl crate::platform::ChangeJournal for SlowJournal {
+        fn token(&self, _: &Path) -> Option<String> {
+            Some("t".into())
+        }
+        fn changes_since(&self, _: &Path, _: &str, deadline: Option<Instant>) -> Option<Changes> {
+            self.0.lock().unwrap().push(deadline);
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            std::thread::sleep(left.unwrap_or_default());
+            None
+        }
+    }
+    impl Platform for SlowJournal {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn journal(&self) -> Option<&dyn crate::platform::ChangeJournal> {
+            Some(self)
+        }
+    }
+
+    #[test]
+    fn a_slow_journal_leaves_time_for_the_scan() {
+        let d = tmp("slow-journal");
+        std::env::set_var("DISK_SWEEP_CACHE_DIR", test_cache());
+        std::fs::write(d.join("f"), vec![1u8; 2 << 20]).unwrap();
+        let slow = SlowJournal(Mutex::default());
+        assert!(!scan(&d, &ScanOptions::default(), &slow).root.incomplete);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let opts = ScanOptions {
+            deadline: Some(deadline),
+            ..ScanOptions::default()
+        };
+        let rep = scan(&d, &opts, &slow);
+        assert_eq!(rep.cache.strategy, "mtime");
+        assert!(!rep.root.incomplete && rep.root.bytes >= 2 << 20);
+        let asked = slow.0.into_inner().unwrap();
+        assert!(asked.len() == 1 && asked[0].unwrap() < deadline);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_incomplete_scan_writes_no_index() {
+        let d = tmp("no-index");
+        std::env::set_var("DISK_SWEEP_CACHE_DIR", test_cache());
+        std::fs::create_dir(d.join("a")).unwrap();
+        std::fs::write(d.join("a/f"), vec![1u8; 2 << 20]).unwrap();
+        let rushed = ScanOptions {
+            deadline: Some(Instant::now()),
+            ..ScanOptions::default()
+        };
+        let rep = scan(&d, &rushed, &GenericPlatform);
+        assert!(rep.root.incomplete && rep.cache.index_path.is_none());
+        assert!(index::load(&d).is_none());
+
+        assert!(
+            !scan(&d, &ScanOptions::default(), &GenericPlatform)
+                .root
+                .incomplete
+        );
+        let before = std::fs::read(index::index_path(&d)).unwrap();
+        assert!(scan(&d, &rushed, &GenericPlatform).root.incomplete);
+        assert_eq!(std::fs::read(index::index_path(&d)).unwrap(), before);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn measure_finds_the_newest_file_times() {
         let d = tmp("times");
         std::fs::create_dir_all(d.join("a/b")).unwrap();
@@ -617,8 +728,7 @@ mod tests {
     #[test]
     fn mtime_cache_matches_fresh_and_sees_new_files() {
         let d = tmp("mtime");
-        let cache = d.join("cache");
-        std::env::set_var("DISK_SWEEP_CACHE_DIR", &cache);
+        std::env::set_var("DISK_SWEEP_CACHE_DIR", test_cache());
         let data = d.join("data");
         std::fs::create_dir_all(data.join("a/b")).unwrap();
         std::fs::write(data.join("a/b/f1"), vec![1u8; 2 << 20]).unwrap();

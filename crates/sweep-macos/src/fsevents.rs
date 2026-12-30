@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sweep_core::platform::{ChangeJournal, Changes};
 
 const DATA_ROOT: &str = "/System/Volumes/Data";
@@ -114,7 +114,12 @@ impl ChangeJournal for FsEventsJournal {
         Some(format!("{id}:{}", volume_uuid(root)?))
     }
 
-    fn changes_since(&self, root: &Path, token: &str) -> Option<Changes> {
+    fn changes_since(
+        &self,
+        root: &Path,
+        token: &str,
+        deadline: Option<Instant>,
+    ) -> Option<Changes> {
         let (id, uuid) = token.split_once(':')?;
         let since: u64 = id.parse().ok()?;
         if volume_uuid(root)?.as_str() != uuid {
@@ -158,10 +163,12 @@ impl ChangeJournal for FsEventsJournal {
                 return None;
             }
             {
+                let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                let patience = left.map_or(REPLAY_TIMEOUT, |l| l.min(REPLAY_TIMEOUT));
                 let st = shared.state.lock().unwrap();
                 let _ = shared
                     .cv
-                    .wait_timeout_while(st, REPLAY_TIMEOUT, |s| !s.done)
+                    .wait_timeout_while(st, patience, |s| !s.done)
                     .unwrap();
             }
             // Stop delivers no further callbacks once it returns, so `shared` can be dropped after.
@@ -212,7 +219,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         std::fs::write(dir.join("sub/new"), b"x").unwrap();
         std::thread::sleep(Duration::from_millis(1500));
-        let ch = j.changes_since(&dir, &token).expect("history");
+        let ch = j.changes_since(&dir, &token, None).expect("history");
         assert!(ch.dirs.contains(&dir.join("sub")), "{:?}", ch);
         std::fs::remove_dir_all(&dir).unwrap();
     }

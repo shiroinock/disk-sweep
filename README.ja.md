@@ -56,7 +56,7 @@ nix develop                                                 # cargo・clippy・r
 ```sh
 disk-sweep overview --depth 1 --human     # 容量の内訳と、計測できなかった場所
 disk-sweep scan ~/Library --depth 2       # サイズのツリーと大きいファイル
-disk-sweep overview --max-seconds 60      # そこで止める。`incomplete` の付いた合計は、少なくともその大きさ
+disk-sweep overview --max-seconds 60      # そこで止める。`incomplete` の付いた合計は、少なくともその大きさ(インデックスには残さない)
 disk-sweep candidates --human             # 既知のキャッシュ・ビルド成果物・VM イメージ・保護対象
 disk-sweep projects ~/code --min-idle-days 30   # 放置されたプロジェクトの node_modules など
 disk-sweep projects ~/code --merged-only        # ブランチがマージ済みの worktree だけ
