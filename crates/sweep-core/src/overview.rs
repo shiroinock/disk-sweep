@@ -1,3 +1,4 @@
+use crate::guard::Guard;
 use crate::model::{ScanNode, Snapshot, Unmeasured, VolumeInfo};
 use crate::platform::Platform;
 use crate::scan::{scan, ScanOptions};
@@ -23,13 +24,17 @@ pub struct Overview {
     pub hints: Vec<String>,
 }
 
-pub fn overview(platform: &dyn Platform, opts: &ScanOptions) -> Overview {
+pub fn overview(guard: &Guard, platform: &dyn Platform, opts: &ScanOptions) -> Overview {
     let roots = platform.data_roots();
     let volume = roots.first().and_then(|r| platform.volume(r));
     let mut nodes = Vec::new();
     let mut unmeasured = Vec::new();
     for r in &roots {
-        let rep = scan(r, opts, platform);
+        // What is refused is in `left_out`.
+        let Ok(scope) = guard.enter(r) else {
+            continue;
+        };
+        let rep = scan(&scope, opts, platform);
         nodes.push(rep.root);
         unmeasured.extend(rep.unmeasured);
     }
@@ -55,6 +60,14 @@ pub fn overview(platform: &dyn Platform, opts: &ScanOptions) -> Overview {
             gb(unaccounted)
         ));
     }
+    let left_out = guard.left_out().len();
+    if left_out > 0 {
+        hints.push(format!(
+            "{} location(s) were not measured, because macOS protects them, so the measured total is a lower bound (`not_measured`). {}",
+            left_out,
+            crate::guard::HOW_TO_INCLUDE
+        ));
+    }
     if out_of_time {
         hints.push("Snapshots were not listed, because time ran out.".into());
     }
@@ -69,7 +82,7 @@ pub fn overview(platform: &dyn Platform, opts: &ScanOptions) -> Overview {
         .iter()
         .any(|u| u.reason == crate::model::DenyReason::Privacy)
     {
-        hints.push("Some paths are privacy-protected. Granting Full Disk Access to the terminal app lets them be measured.".into());
+        hints.push("Some paths are privacy-protected. They could be measured with Full Disk Access, but that is given to the whole app that runs disk-sweep, such as the terminal, and so to everything else started from it, AI agents included. Leave that decision to the human; the numbers are useful without it.".into());
     }
     Overview {
         platform: platform.name().into(),
@@ -110,7 +123,7 @@ mod tests {
             deadline: Some(Instant::now()),
             ..ScanOptions::default()
         };
-        let o = overview(&NoTime, &opts);
+        let o = overview(crate::guard::tests::open_guard(), &NoTime, &opts);
         assert!(o.incomplete);
         assert!(o.hints.iter().any(|h| h.contains("Snapshots")));
     }

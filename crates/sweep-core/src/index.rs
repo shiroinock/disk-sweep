@@ -3,6 +3,7 @@
 //! scan can skip whole subtrees that a change journal (FSEvents on macOS) says are
 //! untouched, or skip per-file stats where the directory mtime is unchanged.
 
+use crate::guard::Guard;
 use crate::model::DenyReason;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -66,22 +67,28 @@ pub fn cache_dir() -> PathBuf {
     }
 }
 
-pub fn index_path(root: &Path) -> PathBuf {
+/// Scans that leave out different locations do not share an index.
+pub fn index_path(root: &Path, guard: &Guard) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     root.hash(&mut h);
     unsafe { libc::geteuid() }.hash(&mut h);
+    let key = guard.key();
+    if !key.is_empty() {
+        key.hash(&mut h);
+    }
     cache_dir().join(format!("index-{:016x}.bin", h.finish()))
 }
 
-pub fn load(root: &Path) -> Option<Index> {
-    let bytes = std::fs::read(index_path(root)).ok()?;
+pub fn load(root: &Path, guard: &Guard) -> Option<Index> {
+    let bytes = guard.read(&index_path(root, guard)).ok()?;
     let idx: Index = bincode::deserialize(&bytes).ok()?;
     (idx.version == INDEX_VERSION && idx.root == root && idx.euid == unsafe { libc::geteuid() })
         .then_some(idx)
 }
 
-pub fn save(idx: &Index) -> std::io::Result<PathBuf> {
-    let path = index_path(&idx.root);
+pub fn save(idx: &Index, guard: &Guard) -> std::io::Result<PathBuf> {
+    let path = index_path(&idx.root, guard);
+    guard.enter(&path).map_err(std::io::Error::other)?;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }

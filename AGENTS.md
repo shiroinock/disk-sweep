@@ -26,6 +26,7 @@ CI runs the first three on macOS and Ubuntu with the latest stable Rust, which m
 - Nothing may delete data outside `plan::apply`. New features produce candidates; they never remove files themselves.
 - A rule that could sign someone out gets `login_risk = "possible"` or `"high"`. Profiles and credentials get `action = "keep"`.
 - Anything that cannot be rebuilt gets `regenerable = false`.
+- Opening a folder that macOS protects makes it ask the human for a permission that then covers their whole terminal. The list, and the only way past it, is `sweep-core/src/guard.rs`; `clippy.toml` forbids opening files and folders without it. When unsure whether a location asks, put it on the list. Check paths before starting a program, such as git, that opens them. `protected_tests.rs` watches the real folders: add new entry points there.
 - Tests and docs use temporary directories and generic paths. Never commit real usernames, home paths, emails or machine details.
 - `setup` must stay a dry run without `--yes`, back up files before editing them, and be reversible with `--uninstall`.
 - Keep `.claude-plugin/plugin.json` `version` equal to the crate version (a test checks this).

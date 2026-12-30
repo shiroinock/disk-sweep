@@ -1,3 +1,5 @@
+use crate::git;
+use crate::guard::{Guard, Scope};
 use crate::model::{Action, Candidate, CandidateStatus, LoginRisk};
 use crate::outlook::{self, Verdict};
 use crate::projects::{self, Basis, ProjectArtifact};
@@ -189,7 +191,20 @@ fn changed(
             let then = basis.and_then(|b| b.git_files.as_ref());
             outlook::new_files(then, artifact.git_files.as_ref()).map(str::to_string)
         };
-        return work.map(|w| format!("checkout {w}")).or_else(files);
+        // With nothing to compare with, not knowing now is not the same as nothing new.
+        let unclear = || {
+            let git_tells = artifact.git_files.is_some()
+                && artifact
+                    .git
+                    .as_ref()
+                    .is_some_and(|g| g.uncommitted.is_some() && g.unpushed.is_some());
+            (basis.is_some_and(|b| b.git_not_asked) && !git_tells)
+                .then(|| outlook::GIT_NOT_ASKED_BEFORE.to_string())
+        };
+        return work
+            .map(|w| format!("checkout {w}"))
+            .or_else(files)
+            .or_else(unclear);
     }
     // Caches can be chosen by their rule whatever the outlook says.
     if item.verdict.is_some_and(|v| v != Verdict::Delete) && !is_project(&item.rule_id) {
@@ -207,7 +222,27 @@ fn changed(
     outlook::no_longer_delete(now.outlook.as_ref(), used_since)
 }
 
-pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -> ApplyReport {
+fn git_not_asked(guard: &Guard, item: &PlanItem) -> Option<&'static str> {
+    let project = item.path.parent().filter(|_| is_project(&item.rule_id))?;
+    git::is_out_of_reach(guard, project).then_some(outlook::GIT_NOT_ASKED)
+}
+
+/// Whether [`apply`] would skip `item` with `strict`, a guard that lets nothing pass.
+/// `look_inside`: it is not known yet whether there are protected locations in it.
+pub fn needs_protected(strict: &Guard, item: &PlanItem, look_inside: bool) -> bool {
+    let Ok(scope) = strict.try_enter(&item.path) else {
+        return true;
+    };
+    git_not_asked(strict, item).is_some() || look_inside && measure(&scope).protected
+}
+
+pub fn apply(
+    guard: &Guard,
+    plan: &Plan,
+    live: &Evaluation,
+    homes: &[PathBuf],
+    dry_run: bool,
+) -> ApplyReport {
     let mut rep = ApplyReport {
         dry_run,
         ..Default::default()
@@ -220,9 +255,22 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
                 reason,
             })
         };
+        // Before anything looks at it, git included.
+        let scope = match guard.enter(&item.path) {
+            Ok(s) => s,
+            Err(b) => {
+                skip(&mut rep, b.to_string());
+                continue;
+            }
+        };
+        // Also for what the human named: they do not know of work that git would have shown.
+        if let Some(why) = git_not_asked(guard, item) {
+            skip(&mut rep, why.into());
+            continue;
+        }
         // Before the check for running programs, which has to be as close to the removal as
         // possible: reading the history takes a while.
-        if item.require_merged && !item.path.parent().is_some_and(crate::git::is_merged) {
+        if item.require_merged && !item.path.parent().is_some_and(|p| git::is_merged(guard, p)) {
             skip(
                 &mut rep,
                 "checkout is no longer clean and merged into the default branch".into(),
@@ -231,7 +279,7 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
         }
         let (artifact, links) = if is_project(&item.rule_id) {
             let basis = item.basis.as_ref();
-            projects::revalidate(&item.path, &item.rule_id, basis, Some(&removals)).unzip()
+            projects::revalidate(guard, &item.path, &item.rule_id, basis, Some(&removals)).unzip()
         } else {
             (None, None)
         };
@@ -259,7 +307,11 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
             (Some(a), Some(links)) => (a.other_filesystem, links),
             // `live` can be from long ago.
             _ => {
-                let m = measure(&item.path);
+                let m = measure(&scope);
+                if m.protected {
+                    skip(&mut rep, outlook::PROTECTED.into());
+                    continue;
+                }
                 (m.other_filesystem, m.links)
             }
         };
@@ -302,10 +354,10 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
             removals.links.entry(file).or_insert(changed);
         }
         let res = match (item.action, item.path.parent()) {
-            (Action::Delete, Some(dir)) => removals.removing_from(dir, || remove(&item.path)),
-            (Action::Delete, None) => remove(&item.path),
+            (Action::Delete, Some(dir)) => removals.removing_from(dir, || scope.remove(&item.path)),
+            (Action::Delete, None) => scope.remove(&item.path),
             (Action::DeleteContents, _) => {
-                removals.removing_from(&item.path, || remove_contents(&item.path, &live.protected))
+                removals.removing_from(&item.path, || remove_contents(&scope, &live.protected))
             }
             (Action::Keep, _) => Ok(()),
         };
@@ -323,23 +375,14 @@ pub fn apply(plan: &Plan, live: &Evaluation, homes: &[PathBuf], dry_run: bool) -
     rep
 }
 
-fn remove(p: &Path) -> std::io::Result<()> {
-    let m = std::fs::symlink_metadata(p)?;
-    if m.is_dir() {
-        std::fs::remove_dir_all(p)
-    } else {
-        std::fs::remove_file(p)
-    }
-}
-
-fn remove_contents(dir: &Path, protected: &[PathBuf]) -> std::io::Result<()> {
+fn remove_contents(scope: &Scope, protected: &[PathBuf]) -> std::io::Result<()> {
     let mut first_err = None;
-    for e in std::fs::read_dir(dir)? {
+    for e in scope.read_dir(scope.path())? {
         let p = e?.path();
         if protected.iter().any(|q| q.starts_with(&p)) {
             continue;
         }
-        if let Err(err) = remove(&p) {
+        if let Err(err) = scope.remove(&p) {
             first_err.get_or_insert(err);
         }
     }
@@ -349,6 +392,7 @@ fn remove_contents(dir: &Path, protected: &[PathBuf]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::tests::{open_guard, scope};
     use crate::model::{Candidate, Kind};
 
     fn cand(path: &Path, risk: LoginRisk, status: CandidateStatus) -> Candidate {
@@ -404,7 +448,7 @@ mod tests {
         std::fs::create_dir_all(d.join("cache/junk")).unwrap();
         std::fs::create_dir_all(d.join("cache/profile/Default")).unwrap();
         std::fs::write(d.join("cache/junk/f"), b"x").unwrap();
-        remove_contents(&d.join("cache"), &[d.join("cache/profile/Default")]).unwrap();
+        remove_contents(&scope(&d.join("cache")), &[d.join("cache/profile/Default")]).unwrap();
         assert!(!d.join("cache/junk").exists());
         assert!(d.join("cache/profile/Default").exists());
         std::fs::remove_dir_all(&d).unwrap();
@@ -419,18 +463,24 @@ mod tests {
         let live = judged(&d);
         let mut plan = make_plan(&live, &Selection::default(), &[]);
         plan.items[0].require_merged = true;
-        assert_eq!(apply(&plan, &live, &[], true).removed.len(), 1);
+        assert_eq!(
+            apply(open_guard(), &plan, &live, &[], true).removed.len(),
+            1
+        );
 
         // Work resumed between planning and applying.
         run(&d, &["commit", "-q", "--allow-empty", "-m", "more"]);
-        assert_eq!(apply(&plan, &live, &[], false).skipped.len(), 1);
+        assert_eq!(
+            apply(open_guard(), &plan, &live, &[], false).skipped.len(),
+            1
+        );
         assert!(d.join("target").exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
     fn judged(d: &Path) -> Evaluation {
-        let mut found = crate::projects::find(d, 2, 0);
-        crate::projects::judge(&mut found, 0, None);
+        let mut found = crate::projects::find(&scope(d), 2, 0);
+        crate::projects::judge(open_guard(), &mut found, 0, None);
         Evaluation {
             candidates: found.into_iter().map(|a| a.candidate).collect(),
             protected: vec![],
@@ -491,8 +541,8 @@ mod tests {
         by_path: bool,
         host: Option<crate::host::HostInfo>,
     ) -> (Plan, Evaluation) {
-        let mut found = projects::find(d, 2, 0);
-        projects::judge(&mut found, 0, None);
+        let mut found = projects::find(&scope(d), 2, 0);
+        projects::judge(open_guard(), &mut found, 0, None);
         found[0].host = host;
         let basis = Basis::new(&found[0], 0);
         let live = Evaluation {
@@ -520,7 +570,7 @@ mod tests {
     }
 
     fn reason(plan: &Plan, live: &Evaluation) -> Option<String> {
-        let mut rep = apply(plan, live, &[], true);
+        let mut rep = apply(open_guard(), plan, live, &[], true);
         assert_eq!(rep.removed.len() + rep.skipped.len(), 1);
         rep.skipped.pop().map(|s| s.reason)
     }
@@ -543,7 +593,7 @@ mod tests {
 
         std::fs::write(d.join("new.rs"), "").unwrap();
         for p in [&plan, &named, &again] {
-            assert_eq!(apply(p, &live, &[], false).skipped.len(), 1);
+            assert_eq!(apply(open_guard(), p, &live, &[], false).skipped.len(), 1);
         }
         assert!(d.join("target").exists());
         std::fs::remove_dir_all(&d).unwrap();
@@ -691,7 +741,7 @@ mod tests {
             let m = std::fs::symlink_metadata(d.join("cache")).unwrap();
             (p.items[0].dev, p.items[0].ino) = (m.dev(), m.ino());
             for dry_run in [true, false] {
-                let rep = apply(p, &eval, &[], dry_run);
+                let rep = apply(open_guard(), p, &eval, &[], dry_run);
                 assert!(rep.removed.is_empty());
                 assert_eq!(rep.skipped[0].reason, outlook::IS_LINK);
             }
@@ -729,7 +779,7 @@ mod tests {
                 continue;
             };
             std::fs::write(part.join("f"), "x").unwrap();
-            let rep = apply(plan, live, &[], false);
+            let rep = apply(open_guard(), plan, live, &[], false);
             assert_eq!(rep.skipped[0].reason, outlook::OTHER_FILESYSTEM);
             assert!(part.join("f").exists());
         }
@@ -765,7 +815,7 @@ mod tests {
         let (plan, live) = joined(true);
         wait();
         std::fs::hard_link(file(&b), b.join("target/new")).unwrap();
-        let rep = apply(&plan, &live, &[], false);
+        let rep = apply(open_guard(), &plan, &live, &[], false);
         assert_eq!(rep.removed.len(), 1, "{rep:?}");
         assert_eq!(rep.skipped.len(), 2);
         assert!(rep.skipped[0].reason.contains("was used after"));
@@ -774,7 +824,7 @@ mod tests {
         std::fs::hard_link(file(&b), file(&a)).unwrap();
         let (plan, live) = joined(false);
         wait();
-        let rep = apply(&plan, &live, &[], false);
+        let rep = apply(open_guard(), &plan, &live, &[], false);
         assert_eq!(rep.removed.len(), 3, "{rep:?}");
         for d in [&a, &b, &c] {
             assert!(!d.join("target").exists());
@@ -809,7 +859,7 @@ mod tests {
             // Also when it was there already, and was named.
             let (again, _) = planned(&d, true);
             for p in [&plan, &named, &again] {
-                let rep = apply(p, &live, &[], false);
+                let rep = apply(open_guard(), p, &live, &[], false);
                 assert!(
                     rep.skipped[0].reason.contains(outlook::REPOSITORY),
                     "{rep:?}"
@@ -879,11 +929,11 @@ mod tests {
         for p in [&plan, &unrecorded] {
             assert_eq!(reason(p, &live), None);
         }
-        let used = projects::find(&d, 2, 0)[0].last_used;
+        let used = projects::find(&scope(&d), 2, 0)[0].last_used;
         std::thread::sleep(std::time::Duration::from_millis(1100));
         std::fs::rename(&old, d.join("target/debug/old")).unwrap();
         // The listing goes by files alone.
-        assert_eq!(projects::find(&d, 2, 0)[0].last_used, used);
+        assert_eq!(projects::find(&scope(&d), 2, 0)[0].last_used, used);
         for p in [&plan, &unrecorded] {
             assert!(reason(p, &live).unwrap().contains("after the plan"));
         }
@@ -899,8 +949,8 @@ mod tests {
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(d.join("target/pkg/package.json"), "{}").unwrap();
         let (outer_plan, live) = planned(&d, false);
-        let mut found = projects::find(&d.join("target/pkg"), 1, 0);
-        projects::judge(&mut found, 0, None);
+        let mut found = projects::find(&scope(&d.join("target/pkg")), 1, 0);
+        projects::judge(open_guard(), &mut found, 0, None);
         let eval = Evaluation {
             candidates: vec![found.remove(0).candidate],
             protected: vec![],
@@ -913,7 +963,7 @@ mod tests {
         assert_eq!(plan.items.len(), 1);
         plan.items.extend(outer_plan.items);
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let rep = apply(&plan, &live, &[], false);
+        let rep = apply(open_guard(), &plan, &live, &[], false);
         assert_eq!(rep.removed.len(), 2, "{rep:?}");
         assert!(!d.join("target").exists());
         std::fs::remove_dir_all(&d).unwrap();

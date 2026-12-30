@@ -1,3 +1,4 @@
+use crate::guard::{classify, Os, INCLUDE_FLAG};
 use crate::model::{DenyReason, Snapshot, VolumeInfo};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -55,6 +56,16 @@ pub trait ChangeJournal: Send + Sync {
 pub trait Platform: Send + Sync {
     fn name(&self) -> &'static str;
 
+    /// Whose rules on protected locations apply. Tests set it to try those of macOS elsewhere.
+    fn os(&self) -> Os {
+        Os::current()
+    }
+
+    /// The home of the user who runs this.
+    fn home(&self) -> PathBuf {
+        current_home()
+    }
+
     /// Roots of the volume(s) holding user data (on macOS: /System/Volumes/Data).
     fn data_roots(&self) -> Vec<PathBuf> {
         vec![PathBuf::from("/")]
@@ -84,18 +95,29 @@ pub trait Platform: Send + Sync {
         list_dirs(Path::new("/home"))
     }
 
+    /// What a command that names `path` needs in addition, with a space before it.
+    fn include_flag(&self, path: &Path) -> &'static str {
+        if classify(path, &self.home(), self.os()).is_some() {
+            INCLUDE_FLAG
+        } else {
+            ""
+        }
+    }
+
     /// Explanation for an unreadable path, plus a command the human can run themselves.
     fn deny_hint(&self, path: &Path, reason: DenyReason) -> (String, Option<String>) {
         match reason {
             DenyReason::Permission => (
                 "Blocked by Unix permissions. A human can measure it with sudo.".into(),
                 Some(format!(
-                    "sudo disk-sweep scan {} --depth 2 > disk-sweep-scan.json",
-                    shell_quote(path)
+                    "sudo disk-sweep scan {} --depth 2{} > disk-sweep-scan.json",
+                    shell_quote(path),
+                    self.include_flag(path)
                 )),
             ),
             DenyReason::Privacy => ("Blocked by OS privacy protection.".into(), None),
             DenyReason::Other => ("Read failed.".into(), None),
+            DenyReason::Protected => (crate::guard::HOW_TO_INCLUDE.into(), None),
         }
     }
 }
@@ -185,6 +207,8 @@ pub fn ps_processes() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Subdirectories by name. Only for system folders with a fixed path, such as `/proc`.
+#[allow(clippy::disallowed_methods)]
 pub fn list_dirs(p: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(p)
         .map(|rd| {

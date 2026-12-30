@@ -3,11 +3,12 @@
 //! safe to delete because the build regenerates them.
 
 use crate::git::{self, GitFiles, GitInfo, MergeState};
+use crate::guard::{Guard, Scope};
 use crate::host::{Gh, HostInfo};
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
 use crate::outlook::{self, Outlook, ProjectFacts};
 use crate::platform::running_executables;
-use crate::scan::{days_since, measure, measure_since, Links, Removals};
+use crate::scan::{days_since, measure, measure_since, Links, Measured, Removals};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -114,6 +115,10 @@ pub struct ProjectArtifact {
     /// Part of the artifact or of the project could not be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
+    /// macOS protects something inside the artifact, so it was not measured. `apply` never
+    /// deletes that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected_inside: bool,
     /// Another file system is mounted inside the artifact. `apply` never deletes that.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub other_filesystem: bool,
@@ -123,6 +128,10 @@ pub struct ProjectArtifact {
     /// What the checkout knows about files in the artifact. Filled in by [`judge`].
     #[serde(skip)]
     pub git_files: Option<GitFiles>,
+    /// git was kept from looking, because it could open a protected location. Filled in by
+    /// [`judge`].
+    #[serde(skip)]
+    pub git_not_asked: bool,
     /// State of the checkout. Filled in by [`judge`]; `None` outside git.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<GitInfo>,
@@ -133,9 +142,9 @@ pub struct ProjectArtifact {
 
 const SKIP_DIRS: &[&str] = &["Library", ".Trash", ".git", "Applications"];
 
-fn newest_mtime(project: &Path, artifacts: &[&str]) -> i64 {
+fn newest_mtime(scope: &Scope, project: &Path, artifacts: &[&str]) -> i64 {
     let mut newest = 0;
-    if let Ok(rd) = std::fs::read_dir(project) {
+    if let Ok(rd) = scope.read_dir(project) {
         for e in rd.filter_map(|e| e.ok()) {
             let name = e.file_name();
             if artifacts.iter().any(|a| name.to_string_lossy() == *a) {
@@ -148,32 +157,45 @@ fn newest_mtime(project: &Path, artifacts: &[&str]) -> i64 {
     }
     // In linked worktrees `.git` is a file that says where the real directory is.
     let dot_git = project.join(".git");
-    let git_dir = std::fs::read_to_string(&dot_git)
+    let guard = scope.guard();
+    let git_dir = guard
+        .read_to_string(&dot_git)
         .ok()
         .and_then(|s| Some(project.join(s.strip_prefix("gitdir: ")?.trim_end())))
         .unwrap_or(dot_git);
     for f in ["index", "HEAD"] {
-        if let Ok(m) = std::fs::metadata(git_dir.join(f)) {
+        let f = git_dir.join(f);
+        if guard.enter(&f).is_err() {
+            continue;
+        }
+        if let Ok(m) = std::fs::metadata(f) {
             newest = newest.max(m.mtime());
         }
     }
     newest
 }
 
-fn detect(dir: &Path) -> Vec<&'static ProjectType> {
+/// `dir`: reached from `scope` without following links.
+fn detect(scope: &Scope, dir: &Path) -> Vec<&'static ProjectType> {
     PROJECT_TYPES
         .iter()
-        .filter(|t| t.markers.iter().any(|m| dir.join(m).exists()))
+        .filter(|t| t.markers.iter().any(|m| scope.exists(dir, m)))
         .collect()
 }
 
 fn collect(
+    scope: &Scope,
     dir: &Path,
     depth: usize,
     max_depth: usize,
     out: &mut Vec<(PathBuf, &'static ProjectType, PathBuf)>,
 ) {
-    let types = detect(dir);
+    if scope.blocked(dir).is_some() {
+        // Only takes note of it.
+        let _ = scope.read_dir(dir);
+        return;
+    }
+    let types = detect(scope, dir);
     let mut artifact_names: Vec<&str> = Vec::new();
     for t in &types {
         for a in t.artifacts {
@@ -190,7 +212,7 @@ fn collect(
     if depth >= max_depth {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    let Ok(rd) = scope.read_dir(dir) else {
         return;
     };
     for e in rd.filter_map(|e| e.ok()) {
@@ -208,7 +230,7 @@ fn collect(
         if name.starts_with('.') {
             continue;
         }
-        collect(&e.path(), depth + 1, max_depth, out);
+        collect(scope, &e.path(), depth + 1, max_depth, out);
     }
 }
 
@@ -216,7 +238,7 @@ fn collect(
 /// lock only the first; newer ones hold that one shared and split the work over the others.
 const CARGO_LOCKS: &[&str] = &[".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
-fn cargo_is_building(target: &Path) -> bool {
+fn cargo_is_building(scope: &Scope, target: &Path) -> bool {
     // Checking takes the lock for a moment. One directory can be listed under two project
     // types, and another disk-sweep may be running, so do not mistake a check for a build.
     static CHECKING: Mutex<()> = Mutex::new(());
@@ -225,35 +247,39 @@ fn cargo_is_building(target: &Path) -> bool {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(20));
         }
-        cargo_lock_is_held(target)
+        cargo_lock_is_held(scope, target)
     })
 }
 
-fn cargo_lock_is_held(target: &Path) -> bool {
+fn cargo_lock_is_held(scope: &Scope, target: &Path) -> bool {
     let locked = |dir: &Path| {
         CARGO_LOCKS.iter().any(|name| {
-            std::fs::File::open(dir.join(name)).is_ok_and(|f| {
-                // Exclusive, so that it also conflicts with shared holders. Closing releases it.
-                let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
-            })
+            let lock = dir.join(name);
+            let Ok(f) = scope.guard().open(&lock) else {
+                // A link into a protected location cannot be checked, so it may be held.
+                return scope.guard().try_enter(&lock).is_err();
+            };
+            // Exclusive, so that it also conflicts with shared holders. Closing releases it.
+            let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
         })
     };
     // Triples and tools such as Miri add levels above the profile directory. Do not
     // descend into a profile itself: `build` and `incremental` can be huge.
-    fn search(dir: &Path, levels: usize, locked: &dyn Fn(&Path) -> bool) -> bool {
+    fn search(scope: &Scope, dir: &Path, levels: usize, locked: &dyn Fn(&Path) -> bool) -> bool {
         locked(dir)
             || levels > 0
-                && !dir.join(".fingerprint").exists()
-                && !dir.join(CARGO_LOCKS[0]).exists()
-                && std::fs::read_dir(dir)
+                && !scope.exists(dir, ".fingerprint")
+                && !scope.exists(dir, CARGO_LOCKS[0])
+                && scope
+                    .read_dir(dir)
                     .into_iter()
                     .flatten()
                     .filter_map(|e| e.ok())
                     .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                    .any(|e| search(&e.path(), levels - 1, locked))
+                    .any(|e| search(scope, &e.path(), levels - 1, locked))
     }
-    search(target, 3, &locked)
+    search(scope, target, 3, &locked)
 }
 
 /// macOS shows the data volume both at `/` and here, and `canonicalize` keeps the prefix.
@@ -276,9 +302,9 @@ fn without_data_prefix(p: &Path) -> &Path {
 ///
 /// Without `running`, looks for programs itself, after checking the lock: the other way
 /// round, a build that ends in between and starts its tests would be missed by both.
-fn users_of(artifact: &Path, running: Option<&[PathBuf]>) -> Vec<String> {
+fn users_of(scope: &Scope, artifact: &Path, running: Option<&[PathBuf]>) -> Vec<String> {
     let mut users: Vec<String> = Vec::new();
-    if artifact.file_name().is_some_and(|n| n == "target") && cargo_is_building(artifact) {
+    if artifact.file_name().is_some_and(|n| n == "target") && cargo_is_building(scope, artifact) {
         users.push("cargo".into());
     }
     let now;
@@ -289,7 +315,7 @@ fn users_of(artifact: &Path, running: Option<&[PathBuf]>) -> Vec<String> {
             &now
         }
     };
-    if let Ok(real) = artifact.canonicalize() {
+    if let Ok(real) = scope.guard().canonicalize(artifact) {
         let real = without_data_prefix(&real);
         users.extend(
             running
@@ -303,8 +329,8 @@ fn users_of(artifact: &Path, running: Option<&[PathBuf]>) -> Vec<String> {
     users
 }
 
-fn status(artifact: &Path, running: Option<&[PathBuf]>) -> CandidateStatus {
-    let users = users_of(artifact, running);
+fn status(scope: &Scope, artifact: &Path, running: Option<&[PathBuf]>) -> CandidateStatus {
+    let users = users_of(scope, artifact, running);
     if users.is_empty() {
         CandidateStatus::Ready
     } else {
@@ -312,18 +338,32 @@ fn status(artifact: &Path, running: Option<&[PathBuf]>) -> CandidateStatus {
     }
 }
 
+fn status_of(scope: &Scope, a: &ProjectArtifact, running: Option<&[PathBuf]>) -> CandidateStatus {
+    if a.protected_inside {
+        return CandidateStatus::Unreadable {
+            hint: outlook::PROTECTED.into(),
+        };
+    }
+    status(scope, &a.candidate.path, running)
+}
+
 /// Everything but the status: check for users last, since measuring the size can take long
 /// enough for one to start. `before`: see [`measure_since`]. Also returns the files with
 /// several links.
 fn describe(
+    scope: &Scope,
     project: &Path,
     t: &ProjectType,
     artifact: &Path,
     home: &Path,
     before: Option<&Removals>,
 ) -> (ProjectArtifact, Links) {
-    let m = measure_since(artifact, before);
-    let idle_days = days_since(newest_mtime(project, t.artifacts));
+    // Below `project`, which was reached without links.
+    let m = match scope.guard().enter(artifact) {
+        Ok(s) => measure_since(&s, before),
+        Err(_) => Measured::left_out(),
+    };
+    let idle_days = days_since(newest_mtime(scope, project, t.artifacts));
     let name = artifact
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -349,10 +389,12 @@ fn describe(
         artifact_unused_days: m.last_used.map(days_since),
         last_used: m.last_used,
         dirs_modified_ns: m.dirs_modified_ns,
-        unreadable: m.denied.is_some() || std::fs::read_dir(project).is_err(),
+        unreadable: m.denied.is_some() || scope.read_dir(project).is_err(),
+        protected_inside: m.protected,
         other_filesystem: m.other_filesystem,
         repository_inside: m.repository,
         git_files: None,
+        git_not_asked: false,
         git: None,
         host: None,
     };
@@ -360,15 +402,16 @@ fn describe(
 }
 
 /// Find build artifacts under `root`. `min_idle_days` filters out projects touched recently.
-pub fn find(root: &Path, max_depth: usize, min_idle_days: u64) -> Vec<ProjectArtifact> {
+pub fn find(scope: &Scope, max_depth: usize, min_idle_days: u64) -> Vec<ProjectArtifact> {
     let mut raw = Vec::new();
-    collect(root, 0, max_depth, &mut raw);
+    let root = scope.path();
+    collect(scope, root, 0, max_depth, &mut raw);
     let running = running_executables();
     let mut v: Vec<ProjectArtifact> = raw
         .par_iter()
         .map(|(proj, t, art)| {
-            let (mut a, _) = describe(proj, t, art, root, None);
-            a.candidate.status = status(art, Some(&running));
+            let (mut a, _) = describe(scope, proj, t, art, root, None);
+            a.candidate.status = status_of(scope, &a, Some(&running));
             a
         })
         .filter(|a| a.idle_days >= min_idle_days)
@@ -379,37 +422,42 @@ pub fn find(root: &Path, max_depth: usize, min_idle_days: u64) -> Vec<ProjectArt
 
 /// Ask git about each checkout, and its host if `host` is given, and fill in the outlooks.
 /// From `stale_days` without use on, a project counts as no longer used.
-pub fn judge(v: &mut [ProjectArtifact], stale_days: u64, host: Option<&Gh>) {
-    judge_with(v, stale_days, &|root, git| {
+pub fn judge(guard: &Guard, v: &mut [ProjectArtifact], stale_days: u64, host: Option<&Gh>) {
+    judge_with(guard, v, stale_days, &|root, git| {
         host.filter(|_| git.has_remote == Some(true))
-            .map(|h| h.inspect(root, git))
+            .map(|h| h.inspect(guard, root, git))
     });
 }
 
 fn judge_with(
+    guard: &Guard,
     v: &mut [ProjectArtifact],
     stale_days: u64,
     ask: &(dyn Fn(&Path, &GitInfo) -> Option<HostInfo> + Sync),
 ) {
     // One checkout can hold many projects, so ask git once per checkout.
-    let roots: Vec<Option<PathBuf>> = v.iter().map(|a| git::checkout_root(&a.project)).collect();
+    let roots: Vec<Option<PathBuf>> = v
+        .iter()
+        .map(|a| git::checkout_root(guard, &a.project))
+        .collect();
     let mut unique: Vec<&PathBuf> = roots.iter().flatten().collect();
     unique.sort();
     unique.dedup();
     let info: HashMap<&PathBuf, (GitInfo, Option<HostInfo>)> = unique
         .into_par_iter()
         .map(|r| {
-            let git = git::inspect(r);
+            let git = git::inspect(guard, r);
             let said = ask(r, &git);
             (r, (git, said))
         })
         .collect();
     v.par_iter_mut().zip(&roots).for_each(|(a, r)| {
+        a.git_not_asked = git::is_out_of_reach(guard, &a.project);
         if let Some((git, said)) = r.as_ref().and_then(|r| info.get(r)) {
-            let tracked = git::is_tracked(&a.project);
+            let tracked = git::is_tracked(guard, &a.project);
             a.git = Some(seen_from_project(git.clone(), tracked));
             a.host = said.clone().filter(|_| tracked);
-            a.git_files = git::files_in(&a.candidate.path);
+            a.git_files = git::files_in(guard, &a.candidate.path);
         }
         let facts = ProjectFacts {
             unused_days: a.idle_days.min(a.artifact_unused_days.unwrap_or(u64::MAX)),
@@ -419,7 +467,7 @@ fn judge_with(
             } else if a.repository_inside {
                 Some(outlook::REPOSITORY)
             } else {
-                a.unreadable.then_some(outlook::UNREADABLE)
+                (a.unreadable || a.protected_inside).then_some(outlook::UNREADABLE)
             },
             git: a.git.as_ref(),
             git_files: a.git_files.as_ref().map(GitFiles::any),
@@ -441,6 +489,10 @@ pub struct Basis {
     #[serde(default)]
     pub git_files: Option<GitFiles>,
     pub git: Option<GitInfo>,
+    /// git was kept from looking, so `git` and `git_files` say nothing. Plans from before this
+    /// was recorded do not have it; git was always asked for those.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_not_asked: bool,
     pub host: Option<HostInfo>,
 }
 
@@ -452,6 +504,7 @@ impl Basis {
             dirs_modified_ns: a.dirs_modified_ns,
             git_files: a.git_files.clone(),
             git: a.git.clone(),
+            git_not_asked: a.git_not_asked,
             host: a.host.clone(),
         }
     }
@@ -487,43 +540,49 @@ pub struct LocalFolder {
 }
 
 /// The topmost projects and git repositories, without looking inside them.
-fn collect_folders(dir: &Path, depth: usize, skip: &Path, out: &mut Vec<PathBuf>) {
+fn collect_folders(scope: &Scope, dir: &Path, depth: usize, skip: &Path, out: &mut Vec<PathBuf>) {
     // Dotfiles kept in git, or a stray package.json, do not make the home one project.
-    if dir != skip && (dir.join(".git").exists() || !detect(dir).is_empty()) {
+    if dir != skip
+        && scope.blocked(dir).is_none()
+        && (git::has_dot_git(scope.guard(), dir) || !detect(scope, dir).is_empty())
+    {
         out.push(dir.to_path_buf());
         return;
     }
     if depth == 0 {
         return;
     }
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    for e in scope.read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if e.file_type().is_ok_and(|t| t.is_dir())
             && !name.starts_with('.')
             && !SKIP_DIRS.contains(&name.as_str())
         {
-            collect_folders(&e.path(), depth - 1, skip, out);
+            collect_folders(scope, &e.path(), depth - 1, skip, out);
         }
     }
 }
 
 /// Folders without a remote whose files have not changed for `stale_days`.
 pub fn local_folders(
-    root: &Path,
+    scope: &Scope,
     max_depth: usize,
     stale_days: u64,
     home: &Path,
 ) -> Vec<LocalFolder> {
     let mut folders = Vec::new();
-    collect_folders(root, max_depth, home, &mut folders);
+    let guard = scope.guard();
+    collect_folders(scope, scope.path(), max_depth, home, &mut folders);
     let mut v: Vec<LocalFolder> = folders
         .into_par_iter()
         .filter_map(|path| {
-            let in_git = path.join(".git").exists() || git::is_tracked(&path);
-            let has_remote = git::has_remote(&path).filter(|_| in_git);
+            let in_git = git::has_dot_git(guard, &path)
+                || git::is_tracked(guard, &path)
+                || git::is_out_of_reach(guard, &path);
+            let has_remote = git::has_remote(guard, &path).filter(|_| in_git);
             // Without the size first, which takes the longest.
             outlook::for_local_folder(in_git, has_remote, u64::MAX, stale_days)?;
-            let m = measure(&path);
+            let m = measure(&guard.enter(&path).ok()?);
             let idle_days = days_since(m.last_modified?);
             let outlook = outlook::for_local_folder(in_git, has_remote, idle_days, stale_days)?;
             Some(LocalFolder {
@@ -551,6 +610,7 @@ pub fn split_merged(v: Vec<ProjectArtifact>) -> (Vec<ProjectArtifact>, Vec<Proje
 /// said for the plan counts as long as the same commit and branch are checked out.
 /// `before`: see [`measure_since`]. Also returns the artifact's files with several links.
 pub fn revalidate(
+    guard: &Guard,
     path: &Path,
     rule_id: &str,
     basis: Option<&Basis>,
@@ -558,16 +618,17 @@ pub fn revalidate(
 ) -> Option<(ProjectArtifact, Links)> {
     let project = path.parent()?;
     let name = path.file_name()?.to_string_lossy().into_owned();
-    detect(project)
+    let scope = guard.enter(project).ok()?;
+    detect(&scope, project)
         .into_iter()
         .find(|t| {
             t.artifacts.contains(&name.as_str()) && rule_id == format!("project:{}:{}", t.id, name)
         })
         .map(|t| {
-            let (a, links) = describe(project, t, path, project, before);
+            let (a, links) = describe(&scope, project, t, path, project, before);
             let mut a = [a];
             let stale_days = basis.map_or(outlook::STALE_DAYS, |b| b.stale_days);
-            judge_with(&mut a, stale_days, &|_, now| {
+            judge_with(guard, &mut a, stale_days, &|_, now| {
                 let basis = basis?;
                 let said = basis.host.clone()?;
                 let same = |then| outlook::same_checkout(then, now);
@@ -579,7 +640,7 @@ pub fn revalidate(
             });
             let [mut a] = a;
             // Last, because the history takes a while to read.
-            a.candidate.status = status(path, None);
+            a.candidate.status = status_of(&scope, &a, None);
             (a, links)
         })
 }
@@ -587,6 +648,7 @@ pub fn revalidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::tests::{open_guard, scope};
     use crate::outlook::Verdict;
 
     #[test]
@@ -598,12 +660,26 @@ mod tests {
         std::fs::create_dir_all(d.join("b/node_modules/x/node_modules")).unwrap();
         std::fs::write(d.join("b/package.json"), "{}").unwrap();
         std::fs::create_dir_all(d.join("c/target")).unwrap(); // no marker: ignored
-        let found = find(&d, 4, 0);
+        let found = find(&scope(&d), 4, 0);
         let mut ids: Vec<_> = found.iter().map(|a| a.candidate.rule_id.clone()).collect();
         ids.sort();
         assert_eq!(ids, ["project:node:node_modules", "project:rust:target"]);
-        assert!(revalidate(&d.join("a/target"), "project:rust:target", None, None).is_some());
-        assert!(revalidate(&d.join("c/target"), "project:rust:target", None, None).is_none());
+        assert!(revalidate(
+            open_guard(),
+            &d.join("a/target"),
+            "project:rust:target",
+            None,
+            None
+        )
+        .is_some());
+        assert!(revalidate(
+            open_guard(),
+            &d.join("c/target"),
+            "project:rust:target",
+            None,
+            None
+        )
+        .is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -612,8 +688,8 @@ mod tests {
         use crate::git::tests::{merge_topic, repo};
         let d = repo("find");
         let judged = || {
-            let mut v = find(&d, 2, 0);
-            judge(&mut v, outlook::STALE_DAYS, None);
+            let mut v = find(&scope(&d), 2, 0);
+            judge(open_guard(), &mut v, outlook::STALE_DAYS, None);
             v
         };
         let (merged, rest) = split_merged(judged());
@@ -626,8 +702,8 @@ mod tests {
     }
 
     fn verdict(d: &Path, stale_days: u64, host: Option<&Gh>) -> Verdict {
-        let mut v = find(d, 2, 0);
-        judge(&mut v, stale_days, host);
+        let mut v = find(&scope(d), 2, 0);
+        judge(open_guard(), &mut v, stale_days, host);
         v[0].candidate.outlook.as_ref().unwrap().verdict
     }
 
@@ -706,9 +782,9 @@ mod tests {
     fn lists_folders_without_a_remote() {
         use crate::git::tests::{repo, run};
         let d = repo("folders");
-        let list = |home: &Path| local_folders(&d, 3, 0, home);
+        let list = |home: &Path| local_folders(&scope(&d), 3, 0, home);
         assert_eq!(list(Path::new("/")).len(), 1);
-        assert!(local_folders(&d, 3, 1, Path::new("/")).is_empty());
+        assert!(local_folders(&scope(&d), 3, 1, Path::new("/")).is_empty());
         run(&d, &["remote", "add", "origin", "https://github.com/o/r"]);
         assert!(list(Path::new("/")).is_empty());
         // The home itself is not a project, but untracked projects inside it are.
@@ -734,7 +810,7 @@ mod tests {
                 .set_modified(old)
                 .unwrap();
         }
-        assert_eq!(days_since(newest_mtime(&wt, &["target"])), 0);
+        assert_eq!(days_since(newest_mtime(&scope(&wt), &wt, &["target"])), 0);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -744,15 +820,34 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let dir = exe.parent().unwrap();
         let name = exe.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(users_of(dir, None).contains(&name));
+        assert!(users_of(&scope(dir), dir, None).contains(&name));
         let data = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").unwrap());
         if data.exists() {
-            assert!(users_of(&data, None).contains(&name));
+            assert!(users_of(&scope(&data), &data, None).contains(&name));
         }
         let empty = std::env::temp_dir().join(format!("ds-idle-{}", std::process::id()));
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(users_of(&empty, None).is_empty());
+        assert!(users_of(&scope(&empty), &empty, None).is_empty());
         std::fs::remove_dir_all(&empty).unwrap();
+    }
+
+    #[test]
+    fn target_is_blocked_when_its_lock_cannot_be_checked() {
+        let d = std::env::temp_dir().join(format!("ds-lock-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let d = {
+            std::fs::create_dir_all(d.join("home/Documents")).unwrap();
+            d.canonicalize().unwrap()
+        };
+        let target = d.join("home/code/target");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::write(d.join("home/Documents/lock"), "").unwrap();
+        let guard = crate::guard::Guard::new(crate::guard::Os::MacOs, &d.join("home"), &[], false);
+        assert!(!cargo_is_building(&guard.enter(&target).unwrap(), &target));
+        let link = target.join("debug/.cargo-lock");
+        std::os::unix::fs::symlink(d.join("home/Documents/lock"), link).unwrap();
+        assert!(cargo_is_building(&guard.enter(&target).unwrap(), &target));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -773,13 +868,16 @@ mod tests {
             let path = target.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let f = std::fs::File::create(path).unwrap();
-            assert!(!cargo_is_building(&target));
+            assert!(!cargo_is_building(&scope(&target), &target));
             assert_eq!(unsafe { libc::flock(f.as_raw_fd(), mode) }, 0);
-            assert!(cargo_is_building(&target), "{file}");
+            assert!(cargo_is_building(&scope(&target), &target), "{file}");
             // The same directory can also be listed as Maven output.
             let maven = PROJECT_TYPES.iter().find(|t| t.id == "maven").unwrap();
             assert!(maven.artifacts.contains(&"target"));
-            assert_ne!(status(&target, Some(&[])), CandidateStatus::Ready);
+            assert_ne!(
+                status(&scope(&target), &target, Some(&[])),
+                CandidateStatus::Ready
+            );
         }
         std::fs::remove_dir_all(&d).unwrap();
     }

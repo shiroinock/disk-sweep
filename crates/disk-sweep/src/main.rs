@@ -1,5 +1,10 @@
+// Tests only open what they made themselves.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod mcp;
 mod ops;
+#[cfg(test)]
+mod protected_tests;
 mod setup;
 
 use anyhow::Result;
@@ -26,6 +31,14 @@ struct Cli {
     /// Also write the JSON result to this file (handy with sudo).
     #[arg(long, global = true)]
     out: Option<PathBuf>,
+    /// macOS: also open locations that it protects (Desktop, Documents, Downloads, photos,
+    /// data of other apps, removable disks, ...).
+    ///
+    /// Off by default: macOS may show permission dialogs, one per location. What is allowed is
+    /// allowed for the app that runs disk-sweep, such as the terminal, and so for everything
+    /// else started from it, AI agents included.
+    #[arg(long, global = true)]
+    include_protected: bool,
 }
 
 #[derive(Args, Clone)]
@@ -51,7 +64,7 @@ struct CacheFlags {
 }
 
 impl CacheFlags {
-    fn to_args(&self, path: Option<PathBuf>) -> ops::ScanArgs {
+    fn to_args(&self, path: Option<PathBuf>, include_protected: bool) -> ops::ScanArgs {
         ops::ScanArgs {
             path,
             depth: Some(self.depth),
@@ -68,6 +81,7 @@ impl CacheFlags {
             ),
             max_age_hours: self.max_age_hours,
             max_seconds: self.max_seconds,
+            include_protected,
         }
     }
 }
@@ -86,11 +100,12 @@ struct TargetFlags {
 }
 
 impl TargetFlags {
-    fn to_args(&self) -> ops::TargetArgs {
+    fn to_args(&self, include_protected: bool) -> ops::TargetArgs {
         ops::TargetArgs {
             all_users: self.all_users,
             homes: self.homes.clone(),
             rules_dirs: self.rules_dirs.clone(),
+            include_protected,
         }
     }
 }
@@ -227,29 +242,37 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let p = ops::platform();
     let p = p.as_ref();
+    let include = cli.include_protected;
+    if let Some(out) = &cli.out {
+        ops::check_output(p, out, include)?;
+    }
     let v: Value = match &cli.cmd {
+        Cmd::Mcp { .. } if include => anyhow::bail!(
+            "--include-protected is not for the whole server: agents set include_protected per call, when the human asked for it"
+        ),
         Cmd::Mcp { allow_apply } => return mcp::serve(*allow_apply),
         Cmd::Skill => {
             print!("{}", setup::SKILL_MD);
             return Ok(());
         }
-        Cmd::Doctor => setup::doctor()?,
+        Cmd::Doctor => setup::doctor(p, include)?,
         Cmd::Setup {
             agents,
             no_skill,
             no_mcp,
             uninstall,
             yes,
-        } => setup::setup(&setup::SetupOpts {
+        } => setup::setup(p, &setup::SetupOpts {
             agents: agents.clone(),
             skill: !no_skill,
             mcp: !no_mcp,
             remove: *uninstall,
             apply: *yes,
+            include_protected: include,
         })?,
-        Cmd::Overview { cache } => ops::overview(p, &cache.to_args(None))?,
-        Cmd::Scan { path, cache } => ops::scan(p, &cache.to_args(Some(path.clone())))?,
-        Cmd::Candidates { target, min_mb } => ops::candidates(p, &target.to_args(), min_mb << 20)?,
+        Cmd::Overview { cache } => ops::overview(p, &cache.to_args(None, include))?,
+        Cmd::Scan { path, cache } => ops::scan(p, &cache.to_args(Some(path.clone()), include))?,
+        Cmd::Candidates { target, min_mb } => ops::candidates(p, &target.to_args(include), min_mb << 20)?,
         Cmd::Projects {
             root,
             max_depth,
@@ -257,13 +280,14 @@ fn main() -> Result<()> {
             merged_only,
             ask_host,
             min_mb,
-        } => ops::projects(&ops::ProjectArgs {
+        } => ops::projects(p, &ops::ProjectArgs {
             root: root.clone(),
             max_depth: Some(*max_depth),
             min_idle_days: Some(*min_idle_days),
             merged_only: *merged_only,
             ask_host: *ask_host,
             min_mb: Some(*min_mb),
+            include_protected: include,
         })?,
         Cmd::Plan {
             target,
@@ -279,7 +303,7 @@ fn main() -> Result<()> {
         } => ops::make_plan(
             p,
             &ops::PlanArgs {
-                target: target.to_args(),
+                target: target.to_args(include),
                 selection: Selection {
                     rule_ids: rule_ids.clone(),
                     paths: paths.clone(),
@@ -298,8 +322,8 @@ fn main() -> Result<()> {
                 out: plan_file.clone(),
             },
         )?,
-        Cmd::Apply { plan, yes, target } => ops::apply(p, plan, !yes, &target.to_args())?,
-        Cmd::Rules { target } => ops::list_rules(&target.to_args())?,
+        Cmd::Apply { plan, yes, target } => ops::apply(p, plan, !yes, &target.to_args(include))?,
+        Cmd::Rules { target } => ops::list_rules(p, &target.to_args(include))?,
     };
     let text = if cli.pretty {
         serde_json::to_string_pretty(&v)?

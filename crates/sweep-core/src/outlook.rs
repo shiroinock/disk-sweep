@@ -54,6 +54,12 @@ pub const OTHER_FILESYSTEM: &str =
 pub const REPOSITORY: &str =
     "there is a git repository inside, which may hold work that exists nowhere else";
 pub const GIT_FILES: &str = "files inside are tracked by git, or neither tracked nor ignored";
+pub const PROTECTED: &str =
+    "macOS protects something inside, which was not measured but would be deleted";
+pub const GIT_NOT_ASKED: &str = "git was not asked, because it could open a location that macOS protects, so nothing tells whether there is unfinished work";
+pub const GIT_NOT_ASKED_BEFORE: &str = "git was not asked when the plan was made, because it could have opened a location that macOS protects, and cannot tell now whether there is unfinished work";
+pub const MAYBE_LATEST: &str =
+    "it may be the newest version, which its rule keeps: macOS protects a place where there could be others";
 pub const UNREADABLE: &str = "part of it could not be read, so nothing tells when it was last used";
 
 type Decision = (Verdict, String);

@@ -3,6 +3,7 @@
 //! stored token. Anything that goes wrong is `Unknown`.
 
 use crate::git::{self, GitInfo, Head};
+use crate::guard::Guard;
 use crate::platform::find_program;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -261,11 +262,11 @@ impl Gh {
     }
 
     /// Ask the host of `root`'s remote about the repository and what is checked out.
-    pub fn inspect(&self, root: &Path, git: &GitInfo) -> HostInfo {
+    pub fn inspect(&self, guard: &Guard, root: &Path, git: &GitInfo) -> HostInfo {
         if self.program.is_none() {
             return HostInfo::unknown("gh is not installed");
         }
-        let pushed = git::pushed(root, git);
+        let pushed = git::pushed(guard, root, git);
         let Some((pushed, repo)) = pushed.and_then(|p| {
             let repo = parse_remote(&p.main_url)?;
             Some((p, repo))

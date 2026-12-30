@@ -8,7 +8,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use sweep_core::platform;
+use sweep_core::guard::{Blocked, Guard, Os};
+use sweep_core::platform::{self, Platform};
 
 pub const SKILL_MD: &str = include_str!("../../../skills/disk-sweep/SKILL.md");
 const SERVER: &str = "disk-sweep";
@@ -30,20 +31,43 @@ impl Agent {
         Agent::Cursor,
     ];
 
-    fn detected(self) -> bool {
-        let home = platform::current_home();
+    fn detected(self, guard: &Guard) -> bool {
+        let home = guard.home();
+        // A link into a protected location is there, even if it cannot be looked into.
+        let has = |d: &Path| guard.try_enter(d).is_err() || d.is_dir();
         match self {
-            Agent::ClaudeCode => home.join(".claude").is_dir() || which("claude").is_some(),
-            Agent::Codex => home.join(".codex").is_dir() || which("codex").is_some(),
+            Agent::ClaudeCode => has(&home.join(".claude")) || which("claude").is_some(),
+            Agent::Codex => has(&home.join(".codex")) || which("codex").is_some(),
             Agent::ClaudeDesktop => {
-                desktop_config().is_some_and(|p| p.parent().is_some_and(|d| d.is_dir()))
+                desktop_config(guard).is_some_and(|p| p.parent().is_some_and(has))
             }
-            Agent::Cursor => home.join(".cursor").is_dir(),
+            Agent::Cursor => has(&home.join(".cursor")),
         }
     }
 
-    fn skill_dir(self) -> Option<PathBuf> {
-        let home = platform::current_home();
+    /// What the agent's own program opens when it starts.
+    fn settings(self, home: &Path) -> Vec<PathBuf> {
+        let dir = |variable: &str, name: &str| {
+            std::env::var_os(variable)
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| home.join(name), PathBuf::from)
+        };
+        let (dir, files) = match self {
+            Agent::ClaudeCode => (
+                dir("CLAUDE_CONFIG_DIR", ".claude"),
+                &["settings.json", "plugins", ".claude.json"][..],
+            ),
+            Agent::Codex => (dir("CODEX_HOME", ".codex"), &["config.toml"][..]),
+            Agent::ClaudeDesktop | Agent::Cursor => return vec![],
+        };
+        let mut all: Vec<PathBuf> = files.iter().map(|f| dir.join(f)).collect();
+        if self == Agent::ClaudeCode {
+            all.push(home.join(".claude.json"));
+        }
+        all
+    }
+
+    fn skill_dir(self, home: &Path) -> Option<PathBuf> {
         match self {
             Agent::ClaudeCode => Some(home.join(".claude/skills").join(SERVER)),
             Agent::Codex => Some(home.join(".codex/skills").join(SERVER)),
@@ -53,10 +77,13 @@ impl Agent {
     }
 }
 
-fn desktop_config() -> Option<PathBuf> {
-    let home = platform::current_home();
-    if cfg!(target_os = "macos") {
-        Some(home.join("Library/Application Support/Claude/claude_desktop_config.json"))
+fn desktop_config(guard: &Guard) -> Option<PathBuf> {
+    if guard.os() == Os::MacOs {
+        Some(
+            guard
+                .home()
+                .join("Library/Application Support/Claude/claude_desktop_config.json"),
+        )
     } else {
         std::env::var_os("APPDATA")
             .map(|a| PathBuf::from(a).join("Claude/claude_desktop_config.json"))
@@ -72,9 +99,9 @@ fn which(bin: &str) -> Option<PathBuf> {
 /// A Nix build lives in `/nix/store/<hash>-...`, which changes on every update and can be
 /// garbage-collected, so prefer the stable profile path (`~/.nix-profile/bin`,
 /// `/run/current-system/sw/bin`, ...) that PATH resolves to.
-pub fn exe() -> PathBuf {
+pub fn exe(guard: &Guard) -> PathBuf {
     let raw = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(SERVER));
-    let real = raw.canonicalize().unwrap_or_else(|_| raw.clone());
+    let real = guard.canonicalize(&raw).unwrap_or_else(|_| raw.clone());
     if real.starts_with("/nix/store") {
         if let Some(p) = which(SERVER) {
             return p;
@@ -94,7 +121,7 @@ pub struct Step {
     /// "skill" or "mcp".
     pub kind: &'static str,
     pub target: String,
-    /// "missing", "outdated", "current", "provided-by-plugin", "managed-elsewhere".
+    /// "missing", "outdated", "current", "provided-by-plugin", "managed-elsewhere", "not-checked".
     pub state: String,
     /// What `--yes` does: "install", "update", "remove", "none", or "manual" (run `command` yourself).
     pub action: &'static str,
@@ -106,8 +133,31 @@ pub struct Step {
     pub note: Option<String>,
 }
 
-fn run_ok(cmd: &str, args: &[&str]) -> bool {
-    Command::new(cmd)
+/// Programs of agents look at the directory they start in, so not in a protected one.
+fn command(guard: &Guard, program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    if std::env::current_dir().is_ok_and(|d| guard.try_enter(&d).is_err()) {
+        cmd.current_dir("/");
+    }
+    cmd
+}
+
+/// A step for what is reached through a link into a protected location.
+fn not_checked(agent: Agent, kind: &'static str, target: &Path, why: Blocked) -> Step {
+    Step {
+        agent,
+        kind,
+        target: target.display().to_string(),
+        state: "not-checked".into(),
+        action: "none",
+        command: None,
+        result: None,
+        note: Some(why.to_string()),
+    }
+}
+
+fn run_ok(guard: &Guard, cmd: &str, args: &[&str]) -> bool {
+    command(guard, cmd)
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -116,8 +166,8 @@ fn run_ok(cmd: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn run(cmd: &str, args: &[String]) -> Result<String, String> {
-    let out = Command::new(cmd)
+fn run(guard: &Guard, cmd: &str, args: &[String]) -> Result<String, String> {
+    let out = command(guard, cmd)
         .args(args)
         .output()
         .map_err(|e| e.to_string())?;
@@ -139,20 +189,23 @@ fn shell_line(cmd: &str, args: &[String]) -> String {
         .join(" ")
 }
 
-fn claude_plugin_installed() -> bool {
-    Command::new("claude")
+fn claude_plugin_installed(guard: &Guard) -> bool {
+    command(guard, "claude")
         .args(["plugin", "list"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("disk-sweep@"))
         .unwrap_or(false)
 }
 
-fn skill_step(agent: Agent, dir: &Path, remove: bool) -> Step {
+fn skill_step(guard: &Guard, agent: Agent, dir: &Path, remove: bool) -> Step {
     let file = dir.join("SKILL.md");
+    if let Err(why) = guard.enter(&file) {
+        return not_checked(agent, "skill", &file, why);
+    }
     let is_link = std::fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
-    let current = std::fs::read_to_string(&file).ok();
+    let current = guard.read_to_string(&file).ok();
     let (state, action, note) = if is_link {
         (
             "managed-elsewhere",
@@ -183,12 +236,16 @@ fn skill_step(agent: Agent, dir: &Path, remove: bool) -> Step {
     }
 }
 
-fn json_config_step(agent: Agent, path: &Path, remove: bool) -> Step {
-    let cfg: Value = std::fs::read(path)
+fn json_config_step(guard: &Guard, agent: Agent, path: &Path, remove: bool) -> Step {
+    if let Err(why) = guard.enter(path) {
+        return not_checked(agent, "mcp", path, why);
+    }
+    let cfg: Value = guard
+        .read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(json!({}));
-    let want = json!({"command": exe(), "args": ["mcp"]});
+    let want = json!({"command": exe(guard), "args": ["mcp"]});
     let have = cfg.pointer(&format!("/mcpServers/{SERVER}"));
     let (state, action) = match (have, remove) {
         (Some(_), true) => ("current", "remove"),
@@ -211,7 +268,7 @@ fn json_config_step(agent: Agent, path: &Path, remove: bool) -> Step {
     }
 }
 
-fn cli_mcp_step(agent: Agent, remove: bool) -> Step {
+fn cli_mcp_step(guard: &Guard, agent: Agent, remove: bool) -> Step {
     let (bin, get, add, rm): (&str, Vec<String>, Vec<String>, Vec<String>) = match agent {
         Agent::ClaudeCode => (
             "claude",
@@ -225,7 +282,7 @@ fn cli_mcp_step(agent: Agent, remove: bool) -> Step {
                 "user".into(),
                 SERVER.into(),
                 "--".into(),
-                exe().display().to_string(),
+                exe(guard).display().to_string(),
                 "mcp".into(),
             ],
             vec![
@@ -244,7 +301,7 @@ fn cli_mcp_step(agent: Agent, remove: bool) -> Step {
                 "add".into(),
                 SERVER.into(),
                 "--".into(),
-                exe().display().to_string(),
+                exe(guard).display().to_string(),
                 "mcp".into(),
             ],
             vec!["mcp".into(), "remove".into(), SERVER.into()],
@@ -269,13 +326,26 @@ fn cli_mcp_step(agent: Agent, remove: bool) -> Step {
         step.command = Some(shell_line(bin, &add));
         return step;
     }
-    if agent == Agent::ClaudeCode && claude_plugin_installed() {
+    // The program knows nothing of the guard, and opens its settings wherever they are.
+    for file in agent.settings(guard.home()) {
+        if let Err(why) = guard.enter(&file) {
+            return Step {
+                target: step.target,
+                ..not_checked(agent, "mcp", &file, why)
+            };
+        }
+    }
+    if agent == Agent::ClaudeCode && claude_plugin_installed(guard) {
         step.state = "provided-by-plugin".into();
         step.note =
             Some("the disk-sweep Claude Code plugin already registers this MCP server".into());
         return step;
     }
-    let present = run_ok(bin, &get.iter().map(String::as_str).collect::<Vec<_>>());
+    let present = run_ok(
+        guard,
+        bin,
+        &get.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     match (present, remove) {
         (true, true) => {
             step.state = "current".into();
@@ -299,32 +369,38 @@ pub struct SetupOpts {
     pub mcp: bool,
     pub remove: bool,
     pub apply: bool,
+    /// Only when the human asked for it.
+    pub include_protected: bool,
 }
 
-pub fn plan_steps(o: &SetupOpts) -> Vec<Step> {
+fn plan_steps(guard: &Guard, o: &SetupOpts) -> Vec<Step> {
     let agents: Vec<Agent> = if o.agents.is_empty() {
-        Agent::ALL.into_iter().filter(|a| a.detected()).collect()
+        Agent::ALL
+            .into_iter()
+            .filter(|a| a.detected(guard))
+            .collect()
     } else {
         o.agents.clone()
     };
     let mut steps = Vec::new();
     for a in agents {
         if o.skill {
-            if let Some(dir) = a.skill_dir() {
-                steps.push(skill_step(a, &dir, o.remove));
+            if let Some(dir) = a.skill_dir(guard.home()) {
+                steps.push(skill_step(guard, a, &dir, o.remove));
             }
         }
         if o.mcp {
             match a {
-                Agent::ClaudeCode | Agent::Codex => steps.push(cli_mcp_step(a, o.remove)),
+                Agent::ClaudeCode | Agent::Codex => steps.push(cli_mcp_step(guard, a, o.remove)),
                 Agent::ClaudeDesktop => {
-                    if let Some(p) = desktop_config() {
-                        steps.push(json_config_step(a, &p, o.remove));
+                    if let Some(p) = desktop_config(guard) {
+                        steps.push(json_config_step(guard, a, &p, o.remove));
                     }
                 }
                 Agent::Cursor => steps.push(json_config_step(
+                    guard,
                     a,
-                    &platform::current_home().join(".cursor/mcp.json"),
+                    &guard.home().join(".cursor/mcp.json"),
                     o.remove,
                 )),
             }
@@ -341,7 +417,7 @@ fn backup(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply_step(s: &Step) -> Result<String> {
+fn apply_step(guard: &Guard, s: &Step) -> Result<String> {
     match (s.kind, s.action) {
         (_, "none") => Ok("skipped".into()),
         (_, "manual") => Ok("needs manual step: run `command`".into()),
@@ -359,7 +435,8 @@ fn apply_step(s: &Step) -> Result<String> {
         }
         ("mcp", _) if s.agent == Agent::ClaudeDesktop || s.agent == Agent::Cursor => {
             let path = PathBuf::from(&s.target);
-            let mut cfg: Value = std::fs::read(&path)
+            let mut cfg: Value = guard
+                .read(&path)
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or(json!({}));
@@ -374,7 +451,10 @@ fn apply_step(s: &Step) -> Result<String> {
             if s.action == "remove" {
                 servers.remove(SERVER);
             } else {
-                servers.insert(SERVER.into(), json!({"command": exe(), "args": ["mcp"]}));
+                servers.insert(
+                    SERVER.into(),
+                    json!({"command": exe(guard), "args": ["mcp"]}),
+                );
             }
             if let Some(d) = path.parent() {
                 std::fs::create_dir_all(d)?;
@@ -386,7 +466,7 @@ fn apply_step(s: &Step) -> Result<String> {
             let cmd = s.command.as_deref().context("no command")?;
             let mut parts = shell_words(cmd);
             let bin = parts.remove(0);
-            run(&bin, &parts).map_err(|e| anyhow::anyhow!(e))
+            run(guard, &bin, &parts).map_err(|e| anyhow::anyhow!(e))
         }
         _ => Ok("skipped".into()),
     }
@@ -422,11 +502,12 @@ fn shell_words(s: &str) -> Vec<String> {
     out
 }
 
-pub fn setup(o: &SetupOpts) -> Result<Value> {
-    let mut steps = plan_steps(o);
+pub fn setup(p: &dyn Platform, o: &SetupOpts) -> Result<Value> {
+    let guard = &crate::ops::guard(p, &[], o.include_protected);
+    let mut steps = plan_steps(guard, o);
     if o.apply {
         for s in &mut steps {
-            s.result = Some(match apply_step(s) {
+            s.result = Some(match apply_step(guard, s) {
                 Ok(r) => r,
                 Err(e) => format!("error: {e:#}"),
             });
@@ -434,9 +515,9 @@ pub fn setup(o: &SetupOpts) -> Result<Value> {
     }
     let pending = steps.iter().filter(|s| s.action != "none").count();
     let manual = steps.iter().filter(|s| s.action == "manual").count();
-    Ok(json!({
+    let v = json!({
         "dry_run": !o.apply,
-        "exe": exe(),
+        "exe": exe(guard),
         "steps": steps,
         "pending": if o.apply { manual } else { pending },
         "next_step": if o.apply && manual > 0 {
@@ -448,16 +529,20 @@ pub fn setup(o: &SetupOpts) -> Result<Value> {
         } else {
             "Everything is already set up."
         },
-    }))
+    });
+    Ok(crate::ops::with_left_out(v, guard))
 }
 
-/// Can this process read TCC-protected locations?
-fn full_disk_access() -> Option<bool> {
-    if !cfg!(target_os = "macos") {
+/// Can this process read TCC-protected locations? `None` if that was not tried, which takes
+/// opening one of them.
+fn full_disk_access(guard: &Guard) -> Option<bool> {
+    if guard.os() != Os::MacOs {
         return None;
     }
-    let probe = platform::current_home().join("Library/Application Support/com.apple.TCC/TCC.db");
-    match std::fs::File::open(&probe) {
+    let probe = guard
+        .home()
+        .join("Library/Application Support/com.apple.TCC/TCC.db");
+    match guard.open(&probe) {
         Ok(_) => Some(true),
         Err(e)
             if e.raw_os_error() == Some(libc::EPERM) || e.raw_os_error() == Some(libc::EACCES) =>
@@ -468,11 +553,27 @@ fn full_disk_access() -> Option<bool> {
     }
 }
 
-pub fn doctor() -> Result<Value> {
-    let exe = exe();
-    let on_path = which(SERVER).and_then(|p| p.canonicalize().ok());
+pub fn doctor(p: &dyn Platform, include_protected: bool) -> Result<Value> {
+    doctor_for(p, include_protected, vec![])
+}
+
+/// `agents`: as in [`SetupOpts`].
+pub fn doctor_for(p: &dyn Platform, include_protected: bool, agents: Vec<Agent>) -> Result<Value> {
+    let guard = &crate::ops::guard(p, &[], include_protected);
+    let exe = exe(guard);
+    let mut on_path = which(SERVER);
+    let mut not_checked = None;
+    if let Some(found) = &on_path {
+        match guard.enter(found) {
+            Ok(_) => on_path = guard.canonicalize(found).ok(),
+            Err(why) => not_checked = Some(why),
+        }
+    }
     let cache = sweep_core::index::cache_dir();
-    let cache_bytes: u64 = std::fs::read_dir(&cache)
+    let cache_bytes: u64 = guard
+        .enter(&cache)
+        .ok()
+        .and_then(|s| s.read_dir(&cache).ok())
         .map(|rd| {
             rd.filter_map(|e| e.ok())
                 .filter_map(|e| e.metadata().ok())
@@ -480,16 +581,24 @@ pub fn doctor() -> Result<Value> {
                 .sum()
         })
         .unwrap_or(0);
-    let fda = full_disk_access();
-    let steps = plan_steps(&SetupOpts {
-        agents: vec![],
-        skill: true,
-        mcp: true,
-        remove: false,
-        apply: false,
-    });
+    let fda = full_disk_access(guard);
+    let steps = plan_steps(
+        guard,
+        &SetupOpts {
+            agents,
+            skill: true,
+            mcp: true,
+            remove: false,
+            apply: false,
+            include_protected,
+        },
+    );
     let mut next = Vec::new();
-    if on_path.as_deref() != Some(exe.as_path()) {
+    if let Some(why) = &not_checked {
+        next.push(format!(
+            "`disk-sweep` on PATH was not checked, so it may be another one than this: {why}"
+        ));
+    } else if on_path.as_deref() != Some(exe.as_path()) {
         next.push(format!(
             "`disk-sweep` on PATH is {:?}, not this binary; add {} to PATH",
             on_path,
@@ -505,20 +614,23 @@ pub fn doctor() -> Result<Value> {
         );
     }
     if fda == Some(false) {
-        next.push("optional: grant Full Disk Access to the terminal or agent app so privacy-protected folders can be measured".into());
+        next.push("this app has no Full Disk Access (macOS 27 may refuse the check even if it has). That is fine: granting it is optional, and gives it to the whole app and to everything else started from it, AI agents included".into());
     }
-    Ok(json!({
+    let v = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "exe": exe,
+        // As found on PATH if that was not checked.
         "on_path": on_path,
-        "platform": crate::ops::platform().name(),
+        "on_path_checked": not_checked.is_none(),
+        "platform": p.name(),
         "running_as_root": platform::is_root(),
         "full_disk_access": fda,
         "index": {"dir": cache, "bytes": cache_bytes},
         "integrations": steps,
         "next_steps": next,
         "ok": next.is_empty(),
-    }))
+    });
+    Ok(crate::ops::with_left_out(v, guard))
 }
 
 #[cfg(test)]
