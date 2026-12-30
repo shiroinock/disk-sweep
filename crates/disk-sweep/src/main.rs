@@ -122,7 +122,7 @@ enum Cmd {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = 6)]
         max_depth: usize,
-        /// Only projects untouched for this many days.
+        /// Only projects untouched for this many days. Does not change what counts as unused.
         #[arg(long, default_value_t = 0)]
         min_idle_days: u64,
         /// Only clean checkouts whose branch was merged into origin's default branch.
@@ -141,11 +141,12 @@ enum Cmd {
     Plan {
         #[command(flatten)]
         target: TargetFlags,
-        /// Include this rule ID (repeatable). Default: every ready, regenerable,
+        /// Include this rule ID (repeatable); of `project:` rules only what the outlook
+        /// advises to delete. Default: every ready, regenerable,
         /// sign-in-safe item whose outlook is `delete`.
         #[arg(long = "rule")]
         rule_ids: Vec<String>,
-        /// Include this exact path (repeatable).
+        /// Include this exact path (repeatable), whatever its outlook.
         #[arg(long = "path")]
         paths: Vec<PathBuf>,
         #[arg(long, value_enum, default_value = "none")]
@@ -156,7 +157,8 @@ enum Cmd {
         /// Also include build artifacts under this root (repeatable).
         #[arg(long = "projects")]
         project_roots: Vec<PathBuf>,
-        /// Default: 30, or 0 with --project-merged-only or --project-ask-host.
+        /// Only look at projects untouched for this many days. Default: 30, or 0 with
+        /// --project-merged-only or --project-ask-host.
         #[arg(long)]
         project_min_idle_days: Option<u64>,
         /// Only clean checkouts whose branch was merged; checked again when applying.
