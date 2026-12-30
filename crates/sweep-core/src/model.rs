@@ -7,6 +7,9 @@ pub struct ScanNode {
     pub path: PathBuf,
     pub bytes: u64,
     pub files: u64,
+    /// Time ran out before all of it was measured: the totals are a lower bound.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub incomplete: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub children: Vec<ScanNode>,
 }

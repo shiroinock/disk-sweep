@@ -30,6 +30,8 @@ pub struct ScanOptions {
     pub one_filesystem: bool,
     pub cache: CacheMode,
     pub max_age_secs: u64,
+    /// Stop here and report what is known by then.
+    pub deadline: Option<Instant>,
 }
 
 impl Default for ScanOptions {
@@ -40,6 +42,7 @@ impl Default for ScanOptions {
             one_filesystem: true,
             cache: CacheMode::Use,
             max_age_secs: 7 * 86400,
+            deadline: None,
         }
     }
 }
@@ -83,6 +86,7 @@ struct Direct {
     top_files: Vec<(PathBuf, u64)>,
     denied: Vec<(PathBuf, DenyReason)>,
     subdirs: Vec<PathBuf>,
+    incomplete: bool,
 }
 
 /// Result of walking one directory: the display node plus everything needed for its record.
@@ -159,10 +163,16 @@ pub fn scan(root: &Path, opts: &ScanOptions, platform: &dyn Platform) -> ScanRep
     } = ctx;
 
     let mut index_path = None;
-    if opts.cache != CacheMode::Off {
+    // Directories that were not finished are not in `updates`. With a journal, what this scan
+    // did not reach is only right as of the old token, so keep the old index as it is.
+    let keep_old_index = w.node.incomplete && old.is_some() && token.is_some();
+    if opts.cache != CacheMode::Off && !keep_old_index {
         let mut dirs = old.map(|i| i.dirs).unwrap_or_default();
         dirs.extend(updates.into_inner().unwrap());
-        index::prune(&mut dirs, root);
+        // Parents of finished directories may be missing in an incomplete index.
+        if !w.node.incomplete {
+            index::prune(&mut dirs, root);
+        }
         let idx = Index {
             version: index::INDEX_VERSION,
             root: root.to_path_buf(),
@@ -230,6 +240,7 @@ fn leaf(path: &Path, bytes: u64, files: u64) -> ScanNode {
         path: path.to_path_buf(),
         bytes,
         files,
+        incomplete: false,
         children: vec![],
     }
 }
@@ -281,11 +292,21 @@ fn node_from_index(
         path: path.to_path_buf(),
         bytes: rec.total_bytes,
         files: rec.total_files,
+        incomplete: false,
         children,
     }
 }
 
 fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked {
+    if ctx.opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        let mut node = leaf(path, 0, 0);
+        node.incomplete = true;
+        return Walked {
+            node,
+            top_files: vec![],
+            denied: vec![],
+        };
+    }
     let old_rec = if force_fresh {
         None
     } else {
@@ -363,6 +384,7 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
         mut top_files,
         denied: mut denied_list,
         subdirs,
+        mut incomplete,
     } = if reuse_direct {
         let r = old_rec.unwrap();
         ctx.reused.fetch_add(1, Ordering::Relaxed);
@@ -379,6 +401,7 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
             top_files: direct_top,
             denied: vec![],
             subdirs: r.subdirs.iter().map(|s| path.join(s)).collect(),
+            incomplete: false,
         }
     } else {
         ctx.rescanned.fetch_add(1, Ordering::Relaxed);
@@ -402,10 +425,12 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
             top_files: vec![],
             denied: vec![],
             subdirs: dirs,
+            incomplete: false,
         };
         for r in results {
             d.bytes += r.node.bytes;
             d.files += r.node.files;
+            d.incomplete |= r.node.incomplete;
             d.top_files.extend(r.top_files);
             d.denied.extend(r.denied);
             d.nodes.push(r.node);
@@ -424,6 +449,7 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
     for k in kids {
         total_bytes += k.node.bytes;
         total_files += k.node.files;
+        incomplete |= k.node.incomplete;
         index::merge_top(&mut top_files, &k.top_files);
         denied_list.extend(k.denied);
         dir_nodes.push(k.node);
@@ -432,6 +458,7 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
     top_files.truncate(index::TOP_FILES);
 
     if ctx.opts.cache != CacheMode::Off
+        && !incomplete
         && (total_bytes >= MIN_RECORD_BYTES || depth_left == ctx.opts.depth)
     {
         let names = subdirs
@@ -459,13 +486,14 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
         children.append(&mut nodes);
         children.sort_by_key(|x| std::cmp::Reverse(x.bytes));
         children.truncate(ctx.opts.top);
-        children.retain(|k| k.bytes > 0);
+        children.retain(|k| k.bytes > 0 || k.incomplete);
     }
     Walked {
         node: ScanNode {
             path: path.to_path_buf(),
             bytes: total_bytes,
             files: total_files,
+            incomplete,
             children,
         },
         top_files,
@@ -481,6 +509,7 @@ pub fn size_of(path: &Path) -> (u64, Option<DenyReason>) {
         one_filesystem: true,
         cache: CacheMode::Off,
         max_age_secs: 0,
+        deadline: None,
     };
     let dev = std::fs::symlink_metadata(path)
         .map(|m| m.dev())
@@ -512,6 +541,25 @@ mod tests {
     }
 
     #[test]
+    fn stops_at_the_deadline_with_what_is_known() {
+        let d = tmp("deadline");
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::write(d.join("a/f"), vec![1u8; 2 << 20]).unwrap();
+        let options = |deadline| ScanOptions {
+            cache: CacheMode::Off,
+            deadline,
+            ..ScanOptions::default()
+        };
+        let rep = scan(&d, &options(Some(Instant::now())), &GenericPlatform);
+        assert!(rep.root.incomplete);
+        let later = Instant::now() + std::time::Duration::from_secs(3600);
+        let rep = scan(&d, &options(Some(later)), &GenericPlatform);
+        assert!(!rep.root.incomplete);
+        assert!(rep.root.bytes >= 2 << 20);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn mtime_cache_matches_fresh_and_sees_new_files() {
         let d = tmp("mtime");
         let cache = d.join("cache");
@@ -540,6 +588,16 @@ mod tests {
             &GenericPlatform,
         );
         assert_eq!(third.root.bytes, fresh.root.bytes);
+
+        // Running out of time must not leave wrong totals in the index.
+        let rushed = ScanOptions {
+            deadline: Some(Instant::now()),
+            ..ScanOptions::default()
+        };
+        assert!(scan(&data, &rushed, &GenericPlatform).root.incomplete);
+        let fourth = scan(&data, &opts, &GenericPlatform);
+        assert!(!fourth.root.incomplete);
+        assert_eq!(fourth.root.bytes, fresh.root.bytes);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

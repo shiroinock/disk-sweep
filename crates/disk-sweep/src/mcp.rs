@@ -25,7 +25,8 @@ fn tools(allow_apply: bool) -> Value {
         "depth": {"type": "integer", "description": "Levels of children to return (default 2)."},
         "top": {"type": "integer", "description": "Children kept per level (default 15)."},
         "cache": {"type": "string", "enum": ["use", "refresh", "off"], "description": "Reuse the scan index (default), rebuild it, or skip it."},
-        "max_age_hours": {"type": "integer", "description": "Ignore an index older than this (default 168)."}
+        "max_age_hours": {"type": "integer", "description": "Ignore an index older than this (default 168)."},
+        "max_seconds": {"type": "integer", "description": "Stop after about this long and return what is known; totals marked `incomplete` are lower bounds. Default: no limit."}
     });
     let target_props = json!({
         "all_users": {"type": "boolean", "description": "Evaluate every user's home. Other homes are only readable when running as root."},

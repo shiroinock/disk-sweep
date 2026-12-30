@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use sweep_core::model::{CandidateStatus, LoginRisk};
 use sweep_core::plan::{self, Plan, Selection};
 use sweep_core::platform::{self, Platform};
@@ -47,6 +48,8 @@ pub struct ScanArgs {
     /// "use" (default), "refresh" or "off".
     pub cache: Option<String>,
     pub max_age_hours: Option<u64>,
+    /// Return what is known after this long. Default: no limit.
+    pub max_seconds: Option<u64>,
 }
 
 impl ScanArgs {
@@ -65,6 +68,9 @@ impl ScanArgs {
                 .max_age_hours
                 .map(|h| h * 3600)
                 .unwrap_or(d.max_age_secs),
+            deadline: self
+                .max_seconds
+                .and_then(|s| Instant::now().checked_add(Duration::from_secs(s))),
         }
     }
 }

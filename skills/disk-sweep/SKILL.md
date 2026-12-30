@@ -22,6 +22,7 @@ description: Free disk space safely with the disk-sweep CLI. Use when the user a
      - `reason: permission` (often another user's home): give the human `suggested_command` to run in their own terminal. Never ask for or type their password. Read the `--out` file afterwards.
      - `reason: privacy` (macOS TCC): sudo does not help. Tell the human to grant Full Disk Access to the app running disk-sweep.
    - `snapshots` lists APFS snapshots. `com.apple.os.update-*` on the system volume are managed by macOS; do not touch them.
+   - If it takes too long, add `--max-seconds 60`. Totals marked `incomplete` are lower bounds; `scan` those directories one at a time.
 2. **Drill down.** `disk-sweep scan <dir> --depth 2` for any large directory. `largest_files` lists files ≥ 50 MiB.
    Repeat scans reuse an index (FSEvents on macOS) and take seconds. Use `--refresh` if numbers look stale.
 3. **List candidates.** `disk-sweep candidates --human` (add `--all-users` under sudo for every account).

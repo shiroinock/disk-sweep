@@ -5,7 +5,7 @@
 
 use crate::model::DenyReason;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -96,19 +96,18 @@ pub fn save(idx: &Index) -> std::io::Result<PathBuf> {
 pub fn prune(dirs: &mut HashMap<PathBuf, DirRec>, root: &Path) {
     let mut keys: Vec<PathBuf> = dirs.keys().cloned().collect();
     keys.sort();
-    let mut alive: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    // Child names of each live directory. Looked up once per child, so a list would take
+    // quadratic time in folders with many large children, such as `/nix/store`.
+    let mut alive: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     for k in keys {
         let keep = k == root
-            || k.parent().is_some_and(|p| {
-                alive.contains(p)
-                    && dirs.get(p).is_some_and(|r| {
-                        k.file_name().is_some_and(|n| {
-                            r.subdirs.iter().any(|s| s.as_str() == n.to_string_lossy())
-                        })
-                    })
-            });
+            || k.parent()
+                .and_then(|p| alive.get(p))
+                .zip(k.file_name())
+                .is_some_and(|(names, n)| names.contains(n.to_string_lossy().as_ref()));
         if keep {
-            alive.insert(k);
+            let names = dirs[&k].subdirs.iter().cloned().collect();
+            alive.insert(k, names);
         } else {
             dirs.remove(&k);
         }
@@ -119,4 +118,58 @@ pub fn merge_top(into: &mut Vec<(PathBuf, u64)>, from: &[(PathBuf, u64)]) {
     into.extend_from_slice(from);
     into.sort_by_key(|x| std::cmp::Reverse(x.1));
     into.truncate(TOP_FILES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(subdirs: Vec<String>) -> DirRec {
+        DirRec {
+            mtime_ns: 0,
+            direct_bytes: 0,
+            direct_files: 0,
+            total_bytes: 0,
+            total_files: 0,
+            subdirs,
+            top_files: vec![],
+            denied: vec![],
+        }
+    }
+
+    #[test]
+    fn prune_drops_what_is_no_longer_listed() {
+        let mut dirs = HashMap::new();
+        for (path, subdirs) in [
+            ("/r", vec!["a", "unrecorded"]),
+            ("/r/a", vec!["b"]),
+            ("/r/a/b", vec![]),
+            ("/r/gone", vec!["c"]),
+            ("/r/gone/c", vec![]),
+            ("/r/unrecorded/d", vec![]),
+        ] {
+            let names = subdirs.into_iter().map(String::from).collect();
+            dirs.insert(PathBuf::from(path), rec(names));
+        }
+        prune(&mut dirs, Path::new("/r"));
+        let mut left: Vec<_> = dirs.keys().map(|p| p.to_str().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["/r", "/r/a", "/r/a/b"]);
+    }
+
+    #[test]
+    fn prune_copes_with_very_many_children() {
+        let n = 100_000;
+        let names: Vec<String> = (0..n).map(|i| format!("{i:032}-package")).collect();
+        let mut dirs: HashMap<PathBuf, DirRec> = names
+            .iter()
+            .map(|s| (Path::new("/r").join(s), rec(vec![])))
+            .collect();
+        dirs.insert("/r".into(), rec(names));
+        let start = std::time::Instant::now();
+        prune(&mut dirs, Path::new("/r"));
+        assert_eq!(dirs.len(), n + 1);
+        // Comparing each child with each name took minutes.
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
 }
