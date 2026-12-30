@@ -14,6 +14,8 @@ pub mod overview;
 pub mod plan;
 pub mod platform;
 pub mod projects;
+#[cfg(test)]
+mod removal_tests;
 pub mod rules;
 pub mod scan;
 
