@@ -254,11 +254,14 @@ fn cargo_is_building(scope: &Scope, target: &Path) -> bool {
 fn cargo_lock_is_held(scope: &Scope, target: &Path) -> bool {
     let locked = |dir: &Path| {
         CARGO_LOCKS.iter().any(|name| {
-            scope.guard().open(&dir.join(name)).is_ok_and(|f| {
-                // Exclusive, so that it also conflicts with shared holders. Closing releases it.
-                let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
-            })
+            let lock = dir.join(name);
+            let Ok(f) = scope.guard().open(&lock) else {
+                // A link into a protected location cannot be checked, so it may be held.
+                return scope.guard().try_enter(&lock).is_err();
+            };
+            // Exclusive, so that it also conflicts with shared holders. Closing releases it.
+            let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
         })
     };
     // Triples and tools such as Miri add levels above the profile directory. Do not
@@ -826,6 +829,25 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         assert!(users_of(&scope(&empty), &empty, None).is_empty());
         std::fs::remove_dir_all(&empty).unwrap();
+    }
+
+    #[test]
+    fn target_is_blocked_when_its_lock_cannot_be_checked() {
+        let d = std::env::temp_dir().join(format!("ds-lock-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let d = {
+            std::fs::create_dir_all(d.join("home/Documents")).unwrap();
+            d.canonicalize().unwrap()
+        };
+        let target = d.join("home/code/target");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::write(d.join("home/Documents/lock"), "").unwrap();
+        let guard = crate::guard::Guard::new(crate::guard::Os::MacOs, &d.join("home"), &[], false);
+        assert!(!cargo_is_building(&guard.enter(&target).unwrap(), &target));
+        let link = target.join("debug/.cargo-lock");
+        std::os::unix::fs::symlink(d.join("home/Documents/lock"), link).unwrap();
+        assert!(cargo_is_building(&guard.enter(&target).unwrap(), &target));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

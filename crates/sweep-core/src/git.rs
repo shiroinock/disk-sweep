@@ -57,10 +57,13 @@ pub struct GitInfo {
 }
 
 /// Whether `dir` is the top of a checkout. A link into a protected location counts: git would
-/// follow it.
+/// follow it. The name alone does not: `/Users/.git` is off limits by its name on every Mac, and
+/// all checkouts are below it.
 pub(crate) fn has_dot_git(guard: &Guard, dir: &Path) -> bool {
     let dot_git = dir.join(".git");
-    guard.exists(&dot_git) || guard.try_enter(&dot_git).is_err()
+    let is_there = || std::fs::symlink_metadata(&dot_git).is_ok();
+    guard.exists(&dot_git)
+        || guard.try_enter(&dot_git).is_err() && (guard.try_enter(dir).is_err() || is_there())
 }
 
 /// The checkout containing `dir`. `.git` is a file in linked worktrees.
@@ -1119,6 +1122,19 @@ pub fn is_merged(guard: &Guard, project: &Path) -> bool {
 pub(crate) mod tests {
     use super::*;
     use crate::guard::tests::open_guard;
+    use crate::guard::Os;
+
+    #[test]
+    fn the_folder_of_all_homes_is_no_checkout() {
+        // `/Users/.git` is off limits by its name, but it is not there.
+        let guard = Guard::new(Os::MacOs, Path::new("/Users/me"), &[], false);
+        assert!(guard.try_enter(Path::new("/Users/.git")).is_err());
+        assert!(!has_dot_git(&guard, Path::new("/Users")));
+        assert!(repositories_above_are_open(
+            &guard,
+            Path::new("/Users/me/code/a")
+        ));
+    }
 
     pub(crate) fn run(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")

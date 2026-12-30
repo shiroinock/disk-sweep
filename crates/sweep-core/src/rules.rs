@@ -466,7 +466,8 @@ pub fn evaluate(
 
     // Homes that are off limits as a whole are one entry each, not one per rule.
     let closed: Vec<&PathBuf> = homes.iter().filter(|h| guard.enter(h).is_err()).collect();
-    let mut protected: Vec<PathBuf> = Vec::new();
+    // Rules that keep something in these are not expanded, so keep all of it.
+    let mut protected: Vec<PathBuf> = closed.iter().map(|h| (*h).clone()).collect();
     let mut jobs: Vec<(&Rule, Match)> = Vec::new();
     for r in active {
         let (found, left_out) = matches(guard, r, homes, &closed);
