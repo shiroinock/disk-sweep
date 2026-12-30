@@ -118,23 +118,31 @@ enum Cmd {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = 6)]
         max_depth: usize,
-        /// Only projects untouched for this many days.
+        /// Only projects untouched for this many days. Does not change what counts as unused.
         #[arg(long, default_value_t = 0)]
         min_idle_days: u64,
         /// Only clean checkouts whose branch was merged into origin's default branch.
         #[arg(long)]
         merged_only: bool,
+        /// Ask github.com, through `gh`, whether each repository is archived and whether the
+        /// branch's pull request is over. Uses the network and your gh sign-in.
+        #[arg(long)]
+        ask_host: bool,
         #[arg(long, default_value_t = 10)]
         min_mb: u64,
     },
     /// Write a deletion plan file. Deletes nothing.
+    ///
+    /// Without --rule or --path, only what `outlook` advises to delete.
     Plan {
         #[command(flatten)]
         target: TargetFlags,
-        /// Include this rule ID (repeatable). Default: every ready, regenerable, sign-in-safe item.
+        /// Include this rule ID (repeatable); of `project:` rules only what the outlook
+        /// advises to delete. Default: every ready, regenerable,
+        /// sign-in-safe item whose outlook is `delete`.
         #[arg(long = "rule")]
         rule_ids: Vec<String>,
-        /// Include this exact path (repeatable).
+        /// Include this exact path (repeatable), whatever its outlook.
         #[arg(long = "path")]
         paths: Vec<PathBuf>,
         #[arg(long, value_enum, default_value = "none")]
@@ -145,12 +153,16 @@ enum Cmd {
         /// Also include build artifacts under this root (repeatable).
         #[arg(long = "projects")]
         project_roots: Vec<PathBuf>,
-        /// Default: 30, or 0 with --project-merged-only.
+        /// Only look at projects untouched for this many days. Default: 30, or 0 with
+        /// --project-merged-only or --project-ask-host.
         #[arg(long)]
         project_min_idle_days: Option<u64>,
         /// Only clean checkouts whose branch was merged; checked again when applying.
         #[arg(long)]
         project_merged_only: bool,
+        /// Like `projects --ask-host`.
+        #[arg(long)]
+        project_ask_host: bool,
         /// Where to write the plan.
         #[arg(long)]
         plan_file: Option<PathBuf>,
@@ -239,12 +251,14 @@ fn main() -> Result<()> {
             max_depth,
             min_idle_days,
             merged_only,
+            ask_host,
             min_mb,
         } => ops::projects(&ops::ProjectArgs {
             root: root.clone(),
             max_depth: Some(*max_depth),
             min_idle_days: Some(*min_idle_days),
             merged_only: *merged_only,
+            ask_host: *ask_host,
             min_mb: Some(*min_mb),
         })?,
         Cmd::Plan {
@@ -256,6 +270,7 @@ fn main() -> Result<()> {
             project_roots,
             project_min_idle_days,
             project_merged_only,
+            project_ask_host,
             plan_file,
         } => ops::make_plan(
             p,
@@ -275,6 +290,7 @@ fn main() -> Result<()> {
                 project_roots: project_roots.clone(),
                 project_min_idle_days: *project_min_idle_days,
                 project_merged_only: *project_merged_only,
+                project_ask_host: *project_ask_host,
                 out: plan_file.clone(),
             },
         )?,

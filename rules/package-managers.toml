@@ -100,6 +100,7 @@ id = "nodebrew-sources"
 title = "nodebrew source tarballs and build trees"
 paths = ["~/.nodebrew/src/*"]
 kind = "build-artifact"
+reuse = "unlikely"
 login_risk = "none"
 regenerable = true
 action = "delete"

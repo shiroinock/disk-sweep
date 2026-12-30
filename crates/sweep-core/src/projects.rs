@@ -2,10 +2,12 @@
 //! a marker file identifies the project type, which names the directories that are
 //! safe to delete because the build regenerates them.
 
-use crate::git::{self, GitInfo, MergeState};
+use crate::git::{self, GitFiles, GitInfo, MergeState};
+use crate::host::{Gh, HostInfo};
 use crate::model::{Action, Candidate, CandidateStatus, Kind, LoginRisk};
+use crate::outlook::{self, Outlook, ProjectFacts};
 use crate::platform::running_executables;
-use crate::scan::size_of;
+use crate::scan::{days_since, measure, measure_since, Links, Removals};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -101,9 +103,32 @@ pub struct ProjectArtifact {
     pub project_type: String,
     /// Days since anything at the project's top level (or its git index) changed.
     pub idle_days: u64,
-    /// Whether the checkout's work has landed. Filled in by [`split_merged`]; `None` outside git.
+    /// Days since any file in the artifact was read, written or linked; `None` if unknown.
+    pub artifact_unused_days: Option<u64>,
+    /// The time behind `artifact_unused_days`.
+    #[serde(skip)]
+    pub last_used: Option<i64>,
+    /// When any directory in the artifact last changed, in nanoseconds. Not a sign of use.
+    #[serde(skip)]
+    pub dirs_modified_ns: Option<i64>,
+    /// Part of the artifact or of the project could not be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+    /// Another file system is mounted inside the artifact. `apply` never deletes that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_filesystem: bool,
+    /// There is a git repository inside the artifact. `apply` never deletes that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repository_inside: bool,
+    /// What the checkout knows about files in the artifact. Filled in by [`judge`].
+    #[serde(skip)]
+    pub git_files: Option<GitFiles>,
+    /// State of the checkout. Filled in by [`judge`]; `None` outside git.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<GitInfo>,
+    /// What the repository's host said. `None` unless asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostInfo>,
 }
 
 const SKIP_DIRS: &[&str] = &["Library", ".Trash", ".git", "Applications"];
@@ -121,8 +146,14 @@ fn newest_mtime(project: &Path, artifacts: &[&str]) -> i64 {
             }
         }
     }
-    for f in [".git/index", ".git/HEAD"] {
-        if let Ok(m) = std::fs::metadata(project.join(f)) {
+    // In linked worktrees `.git` is a file that says where the real directory is.
+    let dot_git = project.join(".git");
+    let git_dir = std::fs::read_to_string(&dot_git)
+        .ok()
+        .and_then(|s| Some(project.join(s.strip_prefix("gitdir: ")?.trim_end())))
+        .unwrap_or(dot_git);
+    for f in ["index", "HEAD"] {
+        if let Ok(m) = std::fs::metadata(git_dir.join(f)) {
             newest = newest.max(m.mtime());
         }
     }
@@ -272,48 +303,60 @@ fn users_of(artifact: &Path, running: Option<&[PathBuf]>) -> Vec<String> {
     users
 }
 
-/// Checks for users last: measuring the size can take long enough for one to start.
-fn to_candidate(
+fn status(artifact: &Path, running: Option<&[PathBuf]>) -> CandidateStatus {
+    let users = users_of(artifact, running);
+    if users.is_empty() {
+        CandidateStatus::Ready
+    } else {
+        CandidateStatus::BlockedRunning { apps: users }
+    }
+}
+
+/// Everything but the status: check for users last, since measuring the size can take long
+/// enough for one to start. `before`: see [`measure_since`]. Also returns the files with
+/// several links.
+fn describe(
     project: &Path,
     t: &ProjectType,
     artifact: &Path,
     home: &Path,
-    running: Option<&[PathBuf]>,
-) -> ProjectArtifact {
-    let (bytes, _) = size_of(artifact);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let idle_days = ((now - newest_mtime(project, t.artifacts)).max(0) / 86400) as u64;
+    before: Option<&Removals>,
+) -> (ProjectArtifact, Links) {
+    let m = measure_since(artifact, before);
+    let idle_days = days_since(newest_mtime(project, t.artifacts));
     let name = artifact
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let users = users_of(artifact, running);
-    ProjectArtifact {
+    let a = ProjectArtifact {
         candidate: Candidate {
             rule_id: format!("project:{}:{}", t.id, name),
             title: format!("{} build output `{}`", t.id, name),
             path: artifact.to_path_buf(),
-            bytes,
+            bytes: m.bytes,
             kind: Kind::BuildArtifact,
             login_risk: LoginRisk::None,
             regenerable: true,
             action: Action::Delete,
-            status: if users.is_empty() {
-                CandidateStatus::Ready
-            } else {
-                CandidateStatus::BlockedRunning { apps: users }
-            },
+            status: CandidateStatus::Ready,
             note: None,
+            outlook: None,
             home: home.to_path_buf(),
         },
         project: project.to_path_buf(),
         project_type: t.id.into(),
         idle_days,
+        artifact_unused_days: m.last_used.map(days_since),
+        last_used: m.last_used,
+        dirs_modified_ns: m.dirs_modified_ns,
+        unreadable: m.denied.is_some() || std::fs::read_dir(project).is_err(),
+        other_filesystem: m.other_filesystem,
+        repository_inside: m.repository,
+        git_files: None,
         git: None,
-    }
+        host: None,
+    };
+    (a, m.links)
 }
 
 /// Find build artifacts under `root`. `min_idle_days` filters out projects touched recently.
@@ -323,32 +366,180 @@ pub fn find(root: &Path, max_depth: usize, min_idle_days: u64) -> Vec<ProjectArt
     let running = running_executables();
     let mut v: Vec<ProjectArtifact> = raw
         .par_iter()
-        .map(|(proj, t, art)| to_candidate(proj, t, art, root, Some(&running)))
+        .map(|(proj, t, art)| {
+            let (mut a, _) = describe(proj, t, art, root, None);
+            a.candidate.status = status(art, Some(&running));
+            a
+        })
         .filter(|a| a.idle_days >= min_idle_days)
         .collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.candidate.bytes));
     v
 }
 
-/// Ask git about each checkout and split into (merged into the default branch, the rest).
-pub fn split_merged(mut v: Vec<ProjectArtifact>) -> (Vec<ProjectArtifact>, Vec<ProjectArtifact>) {
+/// Ask git about each checkout, and its host if `host` is given, and fill in the outlooks.
+/// From `stale_days` without use on, a project counts as no longer used.
+pub fn judge(v: &mut [ProjectArtifact], stale_days: u64, host: Option<&Gh>) {
+    judge_with(v, stale_days, &|root, git| {
+        host.filter(|_| git.has_remote == Some(true))
+            .map(|h| h.inspect(root, git))
+    });
+}
+
+fn judge_with(
+    v: &mut [ProjectArtifact],
+    stale_days: u64,
+    ask: &(dyn Fn(&Path, &GitInfo) -> Option<HostInfo> + Sync),
+) {
     // One checkout can hold many projects, so ask git once per checkout.
     let roots: Vec<Option<PathBuf>> = v.iter().map(|a| git::checkout_root(&a.project)).collect();
     let mut unique: Vec<&PathBuf> = roots.iter().flatten().collect();
     unique.sort();
     unique.dedup();
-    let info: HashMap<&PathBuf, GitInfo> = unique
+    let info: HashMap<&PathBuf, (GitInfo, Option<HostInfo>)> = unique
         .into_par_iter()
-        .map(|r| (r, git::inspect(r)))
+        .map(|r| {
+            let git = git::inspect(r);
+            let said = ask(r, &git);
+            (r, (git, said))
+        })
         .collect();
-    for (a, r) in v.iter_mut().zip(&roots) {
-        a.git = r.as_ref().and_then(|r| info.get(r).cloned());
-        if let Some(g) = &mut a.git {
-            if g.state == MergeState::Merged && !git::is_tracked(&a.project) {
-                g.state = MergeState::Unknown;
-            }
+    v.par_iter_mut().zip(&roots).for_each(|(a, r)| {
+        if let Some((git, said)) = r.as_ref().and_then(|r| info.get(r)) {
+            let tracked = git::is_tracked(&a.project);
+            a.git = Some(seen_from_project(git.clone(), tracked));
+            a.host = said.clone().filter(|_| tracked);
+            a.git_files = git::files_in(&a.candidate.path);
+        }
+        let facts = ProjectFacts {
+            unused_days: a.idle_days.min(a.artifact_unused_days.unwrap_or(u64::MAX)),
+            stale_days,
+            unmeasured: if a.other_filesystem {
+                Some(outlook::OTHER_FILESYSTEM)
+            } else if a.repository_inside {
+                Some(outlook::REPOSITORY)
+            } else {
+                a.unreadable.then_some(outlook::UNREADABLE)
+            },
+            git: a.git.as_ref(),
+            git_files: a.git_files.as_ref().map(GitFiles::any),
+            host: a.host.as_ref(),
+        };
+        a.candidate.outlook = Some(outlook::for_project(&a.candidate, &facts));
+    });
+}
+
+/// What an artifact was judged on when it went into a plan, to compare with when applying.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Basis {
+    pub stale_days: u64,
+    /// When any file in it was last read, written or linked.
+    pub last_used: Option<i64>,
+    /// When any directory in it last changed, in nanoseconds.
+    #[serde(default)]
+    pub dirs_modified_ns: Option<i64>,
+    #[serde(default)]
+    pub git_files: Option<GitFiles>,
+    pub git: Option<GitInfo>,
+    pub host: Option<HostInfo>,
+}
+
+impl Basis {
+    pub fn new(a: &ProjectArtifact, stale_days: u64) -> Self {
+        Self {
+            stale_days,
+            last_used: a.last_used,
+            dirs_modified_ns: a.dirs_modified_ns,
+            git_files: a.git_files.clone(),
+            git: a.git.clone(),
+            host: a.host.clone(),
         }
     }
+}
+
+/// The checkout around an untracked project does not say whether that project is finished.
+fn seen_from_project(git: GitInfo, tracked: bool) -> GitInfo {
+    if tracked {
+        return git;
+    }
+    GitInfo {
+        state: match git.state {
+            MergeState::Merged => MergeState::Unknown,
+            other => other,
+        },
+        has_remote: None,
+        // The project itself may be what is untracked.
+        uncommitted: git.uncommitted.filter(|u| *u),
+        unpushed: None,
+        ..git
+    }
+}
+
+/// A folder with sources that may exist nowhere else. For the human to look at: it is not
+/// a candidate and cannot be put into a plan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalFolder {
+    pub path: PathBuf,
+    pub bytes: u64,
+    /// Days since the contents of any file in it changed.
+    pub idle_days: u64,
+    pub outlook: Outlook,
+}
+
+/// The topmost projects and git repositories, without looking inside them.
+fn collect_folders(dir: &Path, depth: usize, skip: &Path, out: &mut Vec<PathBuf>) {
+    // Dotfiles kept in git, or a stray package.json, do not make the home one project.
+    if dir != skip && (dir.join(".git").exists() || !detect(dir).is_empty()) {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if depth == 0 {
+        return;
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if e.file_type().is_ok_and(|t| t.is_dir())
+            && !name.starts_with('.')
+            && !SKIP_DIRS.contains(&name.as_str())
+        {
+            collect_folders(&e.path(), depth - 1, skip, out);
+        }
+    }
+}
+
+/// Folders without a remote whose files have not changed for `stale_days`.
+pub fn local_folders(
+    root: &Path,
+    max_depth: usize,
+    stale_days: u64,
+    home: &Path,
+) -> Vec<LocalFolder> {
+    let mut folders = Vec::new();
+    collect_folders(root, max_depth, home, &mut folders);
+    let mut v: Vec<LocalFolder> = folders
+        .into_par_iter()
+        .filter_map(|path| {
+            let in_git = path.join(".git").exists() || git::is_tracked(&path);
+            let has_remote = git::has_remote(&path).filter(|_| in_git);
+            // Without the size first, which takes the longest.
+            outlook::for_local_folder(in_git, has_remote, u64::MAX, stale_days)?;
+            let m = measure(&path);
+            let idle_days = days_since(m.last_modified?);
+            let outlook = outlook::for_local_folder(in_git, has_remote, idle_days, stale_days)?;
+            Some(LocalFolder {
+                path,
+                bytes: m.bytes,
+                idle_days,
+                outlook,
+            })
+        })
+        .collect();
+    v.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    v
+}
+
+/// Split judged artifacts into (merged into the default branch, the rest).
+pub fn split_merged(v: Vec<ProjectArtifact>) -> (Vec<ProjectArtifact>, Vec<ProjectArtifact>) {
     v.into_iter().partition(|a| {
         a.git
             .as_ref()
@@ -356,8 +547,15 @@ pub fn split_merged(mut v: Vec<ProjectArtifact>) -> (Vec<ProjectArtifact>, Vec<P
     })
 }
 
-/// Re-derive a project artifact candidate for one path, used when applying a plan.
-pub fn revalidate(path: &Path, rule_id: &str) -> Option<Candidate> {
+/// Look at one artifact again, right before deleting it. The host is not asked again: what it
+/// said for the plan counts as long as the same commit and branch are checked out.
+/// `before`: see [`measure_since`]. Also returns the artifact's files with several links.
+pub fn revalidate(
+    path: &Path,
+    rule_id: &str,
+    basis: Option<&Basis>,
+    before: Option<&Removals>,
+) -> Option<(ProjectArtifact, Links)> {
     let project = path.parent()?;
     let name = path.file_name()?.to_string_lossy().into_owned();
     detect(project)
@@ -365,12 +563,31 @@ pub fn revalidate(path: &Path, rule_id: &str) -> Option<Candidate> {
         .find(|t| {
             t.artifacts.contains(&name.as_str()) && rule_id == format!("project:{}:{}", t.id, name)
         })
-        .map(|t| to_candidate(project, t, path, project, None).candidate)
+        .map(|t| {
+            let (a, links) = describe(project, t, path, project, before);
+            let mut a = [a];
+            let stale_days = basis.map_or(outlook::STALE_DAYS, |b| b.stale_days);
+            judge_with(&mut a, stale_days, &|_, now| {
+                let basis = basis?;
+                let said = basis.host.clone()?;
+                let same = |then| outlook::same_checkout(then, now);
+                Some(if basis.git.as_ref().is_some_and(same) {
+                    said
+                } else {
+                    HostInfo::unknown("something else is checked out since the host was asked")
+                })
+            });
+            let [mut a] = a;
+            // Last, because the history takes a while to read.
+            a.candidate.status = status(path, None);
+            (a, links)
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outlook::Verdict;
 
     #[test]
     fn finds_rust_and_node_artifacts() {
@@ -385,8 +602,8 @@ mod tests {
         let mut ids: Vec<_> = found.iter().map(|a| a.candidate.rule_id.clone()).collect();
         ids.sort();
         assert_eq!(ids, ["project:node:node_modules", "project:rust:target"]);
-        assert!(revalidate(&d.join("a/target"), "project:rust:target").is_some());
-        assert!(revalidate(&d.join("c/target"), "project:rust:target").is_none());
+        assert!(revalidate(&d.join("a/target"), "project:rust:target", None, None).is_some());
+        assert!(revalidate(&d.join("c/target"), "project:rust:target", None, None).is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -394,12 +611,130 @@ mod tests {
     fn merged_only_keeps_unfinished_checkouts() {
         use crate::git::tests::{merge_topic, repo};
         let d = repo("find");
-        let (merged, rest) = split_merged(find(&d, 2, 0));
+        let judged = || {
+            let mut v = find(&d, 2, 0);
+            judge(&mut v, outlook::STALE_DAYS, None);
+            v
+        };
+        let (merged, rest) = split_merged(judged());
         assert!(merged.is_empty());
         assert_eq!(rest[0].git.as_ref().unwrap().state, MergeState::Unmerged);
         merge_topic(&d);
-        let (merged, rest) = split_merged(find(&d, 2, 0));
+        let (merged, rest) = split_merged(judged());
         assert_eq!((merged.len(), rest.len()), (1, 0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn verdict(d: &Path, stale_days: u64, host: Option<&Gh>) -> Verdict {
+        let mut v = find(d, 2, 0);
+        judge(&mut v, stale_days, host);
+        v[0].candidate.outlook.as_ref().unwrap().verdict
+    }
+
+    #[test]
+    fn verdict_follows_the_checkout() {
+        use crate::git::tests::{repo, run};
+        let d = repo("verdict");
+        let stale = outlook::STALE_DAYS;
+        // No remote. A limit of 0 days makes everything count as unused.
+        assert_eq!(verdict(&d, stale, None), Verdict::Keep);
+        assert_eq!(verdict(&d, 0, None), Verdict::Ask);
+        run(&d, &["remote", "add", "origin", "https://github.com/o/r"]);
+        // `topic` is not pushed.
+        assert_eq!(verdict(&d, 0, None), Verdict::Keep);
+        run(&d, &["update-ref", "refs/remotes/origin/topic", "topic"]);
+        assert_eq!(verdict(&d, 0, None), Verdict::Delete);
+        assert_eq!(verdict(&d, stale, None), Verdict::Keep);
+        // An untracked project inside, which also makes the checkout dirty.
+        std::fs::create_dir_all(d.join("new/target")).unwrap();
+        std::fs::write(d.join("new/Cargo.toml"), "").unwrap();
+        assert_eq!(verdict(&d, 0, None), Verdict::Keep);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn unreadable_parts_are_not_taken_for_unused() {
+        use crate::git::tests::{merge_topic, repo, run};
+        use std::os::unix::fs::PermissionsExt;
+        if crate::platform::is_root() {
+            return; // Root can read everything.
+        }
+        let d = repo("unreadable");
+        run(&d, &["remote", "add", "origin", "https://github.com/o/r"]);
+        merge_topic(&d);
+        assert_eq!(verdict(&d, 0, None), Verdict::Delete);
+        let secret = d.join("target/secret");
+        std::fs::create_dir(&secret).unwrap();
+        let mode = |m| std::fs::set_permissions(&secret, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o000);
+        assert_eq!(verdict(&d, 0, None), Verdict::Ask);
+        mode(0o755);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn verdict_follows_the_host() {
+        use crate::git::tests::{repo, run};
+        use crate::host::tests::fake_gh;
+        let d = repo("host");
+        run(&d, &["remote", "add", "origin", "https://github.com/o/r"]);
+        run(&d, &["update-ref", "refs/remotes/origin/topic", "topic"]);
+        let about = |archived: bool| {
+            format!(
+                r#"{{"archived":{archived},"fork":false,"default_branch":"main","owner":{{"login":"o"}}}}"#
+            )
+        };
+        let open = r#"[{"state":"open","merged_at":null,"head":{"sha":"x"}}]"#;
+        let stale = outlook::STALE_DAYS;
+        for (tag, about, pulls, recent, old) in [
+            ("v1", about(true), "[]", Verdict::Delete, Verdict::Delete),
+            ("v2", about(false), "[]", Verdict::Keep, Verdict::Delete),
+            ("v3", about(false), open, Verdict::Keep, Verdict::Keep),
+            ("v4", String::new(), "", Verdict::Keep, Verdict::Ask),
+        ] {
+            let (gh, dir) = fake_gh(tag, &about, pulls);
+            assert_eq!(verdict(&d, stale, Some(&gh)), recent, "{tag}");
+            assert_eq!(verdict(&d, 0, Some(&gh)), old, "{tag}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Asked, but gh is not installed.
+        assert_eq!(verdict(&d, 0, Some(&Gh::missing())), Verdict::Ask);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn lists_folders_without_a_remote() {
+        use crate::git::tests::{repo, run};
+        let d = repo("folders");
+        let list = |home: &Path| local_folders(&d, 3, 0, home);
+        assert_eq!(list(Path::new("/")).len(), 1);
+        assert!(local_folders(&d, 3, 1, Path::new("/")).is_empty());
+        run(&d, &["remote", "add", "origin", "https://github.com/o/r"]);
+        assert!(list(Path::new("/")).is_empty());
+        // The home itself is not a project, but untracked projects inside it are.
+        std::fs::create_dir_all(d.join("plain")).unwrap();
+        std::fs::write(d.join("plain/package.json"), "{}").unwrap();
+        let found = list(&d);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, d.join("plain"));
+        assert_eq!(found[0].outlook.verdict, Verdict::Ask);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn linked_worktrees_are_as_recent_as_their_index() {
+        use crate::git::tests::{repo, run};
+        let d = repo("linked");
+        run(&d, &["worktree", "add", "-q", "wt", "main"]);
+        let wt = d.join("wt");
+        let old = std::time::SystemTime::now() - Duration::from_secs(90 * 86400);
+        for f in ["Cargo.toml", ".gitignore", ".git"] {
+            std::fs::File::open(wt.join(f))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert_eq!(days_since(newest_mtime(&wt, &["target"])), 0);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -443,8 +778,8 @@ mod tests {
             assert!(cargo_is_building(&target), "{file}");
             // The same directory can also be listed as Maven output.
             let maven = PROJECT_TYPES.iter().find(|t| t.id == "maven").unwrap();
-            let c = to_candidate(&d, maven, &target, &d, Some(&[])).candidate;
-            assert_ne!(c.status, CandidateStatus::Ready);
+            assert!(maven.artifacts.contains(&"target"));
+            assert_ne!(status(&target, Some(&[])), CandidateStatus::Ready);
         }
         std::fs::remove_dir_all(&d).unwrap();
     }

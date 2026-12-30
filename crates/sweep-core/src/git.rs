@@ -41,6 +41,18 @@ pub struct GitInfo {
     pub branch: Option<String>,
     /// The ref HEAD was compared with, e.g. `origin/main`.
     pub base: Option<String>,
+    /// What HEAD points at.
+    #[serde(default)]
+    pub commit: Option<String>,
+    /// Here and below, `None` means that git could not tell.
+    #[serde(default)]
+    pub has_remote: Option<bool>,
+    /// Uncommitted or untracked files.
+    #[serde(default)]
+    pub uncommitted: Option<bool>,
+    /// HEAD has commits that no remote-tracking branch contains.
+    #[serde(default)]
+    pub unpushed: Option<bool>,
 }
 
 /// The checkout containing `dir`. `.git` is a file in linked worktrees.
@@ -164,21 +176,280 @@ fn hides_changes(root: &Path) -> Option<bool> {
 pub fn inspect(root: &Path) -> GitInfo {
     let base = default_branch(root);
     let branch = points_to(root, "HEAD", "refs/heads/");
+    let own_tree = reads_own_tree(root).unwrap_or(false);
+    let tree = if own_tree {
+        tree_state(root).unwrap_or(Tree::Unknown)
+    } else {
+        Tree::Unknown
+    };
     let state = match (&base, &branch) {
         (None, _) => MergeState::Unknown,
         (_, None) => MergeState::Detached,
-        (Some(base), Some(branch)) => {
-            merge_state(root, base, branch).unwrap_or(MergeState::Unknown)
-        }
+        _ if !own_tree => MergeState::Unknown,
+        (Some(base), Some(branch)) if is_long_lived(branch, base) => MergeState::LongLived,
+        (Some(base), Some(branch)) => match tree {
+            Tree::Clean => merge_state(root, base, branch).unwrap_or(MergeState::Unknown),
+            Tree::Dirty => MergeState::Dirty,
+            Tree::FiltersNotRun => MergeState::FiltersNotRun,
+            Tree::Unknown => MergeState::Unknown,
+        },
     };
+    let unpushed = git(
+        root,
+        &["rev-list", "--count", "HEAD", "--not", "--remotes", "--"],
+    );
     GitInfo {
         state,
         branch,
         base,
+        commit: git(root, &["rev-parse", "-q", "--verify", "HEAD"]),
+        has_remote: has_remote(root),
+        uncommitted: match tree {
+            Tree::Clean => Some(false),
+            Tree::Dirty => Some(true),
+            Tree::FiltersNotRun | Tree::Unknown => None,
+        },
+        unpushed: unpushed.map(|n| n != "0"),
     }
 }
 
-fn is_long_lived(branch: &str, base: &str) -> bool {
+pub fn has_remote(dir: &Path) -> Option<bool> {
+    git(dir, &["remote"]).map(|r| !r.is_empty())
+}
+
+/// A branch somewhere else that a pull request for this checkout could come from.
+/// `R` says where: the name (or URL) of a remote, and later its URLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head<R> {
+    pub remote: R,
+    pub branch: String,
+    /// The checked-out branch under its own name on the main remote, as opposed to another
+    /// branch that happens to hold the same commit.
+    pub own: bool,
+}
+
+/// Where the checkout was pushed to. URLs may contain credentials: do not print them.
+pub struct Pushed {
+    /// `origin`, or the only remote.
+    pub main_url: String,
+    pub heads: Vec<Head<Vec<String>>>,
+    /// False when there may be others.
+    pub complete: bool,
+}
+
+/// What git knows about remotes and their branches. Refs are full names.
+#[derive(Debug, Clone, Default)]
+struct RemoteRefs {
+    branch: Option<String>,
+    /// The ref of the default branch.
+    default: Option<String>,
+    main_remote: String,
+    /// Remotes with their fetch refspecs.
+    remotes: Vec<(String, Vec<String>)>,
+    /// Remote and ref there that the branch is configured to follow or to be pushed to.
+    configured: Vec<(String, String)>,
+    /// Remote-tracking refs: all, those at HEAD, and those that contain it.
+    all: Vec<String>,
+    at_head: Vec<String>,
+    containing: Vec<String>,
+}
+
+/// More branches than this are not worth a query each.
+const MAX_HEADS: usize = 5;
+
+impl RemoteRefs {
+    /// The remote and the ref there that a remote-tracking ref stands for.
+    fn source(&self, tracking: &str) -> Option<(&str, String)> {
+        self.remotes.iter().find_map(|(name, specs)| {
+            let there = specs.iter().find_map(|spec| {
+                let (from, to) = spec.trim_start_matches('+').split_once(':')?;
+                match to.split_once('*') {
+                    Some((before, after)) => {
+                        let rest = tracking.strip_prefix(before)?.strip_suffix(after)?;
+                        Some(from.replacen('*', rest, 1))
+                    }
+                    None => (to == tracking).then(|| from.to_string()),
+                }
+            })?;
+            Some((name.as_str(), there))
+        })
+    }
+
+    /// Every branch elsewhere that may be this checkout under whatever name, and whether
+    /// that is certain to be all of them.
+    fn heads(&self) -> (Vec<Head<String>>, bool) {
+        let mut heads: Vec<Head<String>> = Vec::new();
+        let mut complete = true;
+        let mut add = |remote: &str, branch: &str| {
+            let head = Head {
+                remote: remote.to_string(),
+                branch: branch.to_string(),
+                own: remote == self.main_remote && self.branch.as_deref() == Some(branch),
+            };
+            if !heads.contains(&head) {
+                heads.push(head);
+            }
+        };
+        let default = self.default.as_deref().and_then(|d| self.source(d));
+        if let Some(branch) = &self.branch {
+            add(&self.main_remote, branch);
+        }
+        for (remote, there) in &self.configured {
+            // `.` follows a local branch. Following the default branch only says where the
+            // work started, unless this is that branch.
+            if remote == "."
+                || default
+                    .as_ref()
+                    .is_some_and(|(r, t)| r == remote && t == there)
+            {
+                continue;
+            }
+            match there.strip_prefix("refs/heads/") {
+                Some(branch) => add(remote, branch),
+                None => complete = false,
+            }
+        }
+        // Adds the branches behind `refs`. Whether each ref could be told, and whether one of
+        // those that contain HEAD has been accounted for.
+        let from_refs = |refs: &[&String], add: &mut dyn FnMut(&str, &str)| {
+            let (mut all, mut located) = (true, false);
+            for r in refs {
+                match self.source(r) {
+                    Some((remote, there)) => match there.strip_prefix("refs/heads/") {
+                        Some(branch) => {
+                            add(remote, branch);
+                            located |= self.containing.contains(r);
+                        }
+                        // Copies of pull requests: the branch itself is somewhere else.
+                        None if there.starts_with("refs/pull/") => {}
+                        None => all = false,
+                    },
+                    None => all = false,
+                }
+            }
+            (all, located)
+        };
+        let other = |r: &&String| Some(r.as_str()) != self.default.as_deref();
+        let same_name = |r: &&String| {
+            self.source(r).is_some_and(|(_, there)| {
+                there.strip_prefix("refs/heads/") == self.branch.as_deref() && self.branch.is_some()
+            })
+        };
+        let named: Vec<&String> = self.all.iter().filter(same_name).collect();
+        let (_, by_name) = from_refs(&named, &mut add);
+        let here: Vec<&String> = self.at_head.iter().filter(other).collect();
+        let (all, by_commit) = from_refs(&here, &mut add);
+        complete &= all;
+        // Pushed under another name, where someone added more. Once the default branch has
+        // the commit, every newer branch contains it too, which says nothing.
+        let landed = self
+            .default
+            .as_ref()
+            .is_some_and(|d| self.containing.contains(d));
+        if !by_name && !by_commit && !landed {
+            let newer: Vec<&String> = self.containing.iter().filter(other).collect();
+            let (all, located) = from_refs(&newer, &mut add);
+            // Something may have the commit, but not as a branch that can be named.
+            complete &= all && (newer.is_empty() || located);
+        }
+        complete &= heads.len() <= MAX_HEADS;
+        heads.truncate(MAX_HEADS);
+        (heads, complete)
+    }
+}
+
+/// `None` if there is no `origin` among several remotes, or git could not tell.
+pub fn pushed(root: &Path, info: &GitInfo) -> Option<Pushed> {
+    let names = git(root, &["remote"])?;
+    let names: Vec<&str> = names.lines().collect();
+    let main_remote = match names[..] {
+        [only] => only,
+        _ => names.iter().copied().find(|n| *n == "origin")?,
+    };
+    // An unset key also counts as a failure.
+    let config = |key: &str| -> Vec<String> {
+        git(root, &["config", "--get-all", key])
+            .map(|v| v.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let refs = |filter: &[&str]| -> Option<Vec<String>> {
+        let mut args = vec!["for-each-ref", "--format=%(refname) %(symref)"];
+        args.extend(filter);
+        args.push("refs/remotes");
+        let out = git(root, &args)?;
+        // `origin/HEAD` is another name for a ref that is listed itself.
+        let direct = out.lines().filter_map(|l| {
+            let (name, target) = l.split_once(' ').unwrap_or((l, ""));
+            target.is_empty().then(|| name.to_string())
+        });
+        Some(direct.collect())
+    };
+    let mut configured = Vec::new();
+    if let Some(b) = &info.branch {
+        let last = |key: String| config(&key).pop();
+        if let (Some(remote), Some(there)) = (
+            last(format!("branch.{b}.remote")),
+            last(format!("branch.{b}.merge")),
+        ) {
+            configured.push((remote, there));
+        }
+        if let Some(remote) =
+            last(format!("branch.{b}.pushRemote")).or_else(|| last("remote.pushDefault".into()))
+        {
+            configured.push((remote, format!("refs/heads/{b}")));
+        }
+    }
+    let all = refs(&[]);
+    let at_head = refs(&["--points-at", "HEAD"]);
+    let containing = refs(&["--contains", "HEAD"]);
+    let known = all.is_some() && at_head.is_some() && containing.is_some();
+    let facts = RemoteRefs {
+        branch: info.branch.clone(),
+        default: info.base.as_ref().map(|b| format!("refs/remotes/{b}")),
+        main_remote: main_remote.to_string(),
+        remotes: names
+            .iter()
+            .map(|n| (n.to_string(), config(&format!("remote.{n}.fetch"))))
+            .collect(),
+        configured,
+        all: all.unwrap_or_default(),
+        at_head: at_head.unwrap_or_default(),
+        containing: containing.unwrap_or_default(),
+    };
+    let (heads, complete) = facts.heads();
+    // A remote can be fetched from one place and pushed to others. What is configured for a
+    // branch may also be a URL instead of a remote.
+    let urls = |remote: &str| -> Vec<String> {
+        if !names.contains(&remote) {
+            return vec![remote.to_string()];
+        }
+        let mut urls = Vec::new();
+        for args in [
+            &["remote", "get-url", "--", remote][..],
+            &["remote", "get-url", "--push", "--all", "--", remote],
+        ] {
+            let out = git(root, args).unwrap_or_default();
+            urls.extend(out.lines().map(str::to_string));
+        }
+        urls.sort();
+        urls.dedup();
+        urls
+    };
+    Some(Pushed {
+        main_url: git(root, &["remote", "get-url", "--", main_remote])?,
+        heads: heads
+            .into_iter()
+            .map(|h| Head {
+                remote: urls(&h.remote),
+                branch: h.branch,
+                own: h.own,
+            })
+            .collect(),
+        complete: complete && known,
+    })
+}
+
+pub(crate) fn is_long_lived(branch: &str, base: &str) -> bool {
     const NAMES: &[&str] = &[
         "main",
         "master",
@@ -197,21 +468,28 @@ fn is_long_lived(branch: &str, base: &str) -> bool {
         || branch.starts_with("release-")
 }
 
-fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
+#[derive(Clone, Copy)]
+enum Tree {
+    Clean,
+    Dirty,
+    FiltersNotRun,
+    Unknown,
+}
+
+/// Whether what git says is about the files in `root`, and all of them.
+fn reads_own_tree(root: &Path) -> Option<bool> {
     // `core.worktree` can make git look at another directory than this one.
     let top = git(root, &["rev-parse", "--show-toplevel"])?;
     if Path::new(&top).canonicalize().ok()? != root.canonicalize().ok()? {
-        return Some(MergeState::Unknown);
+        return Some(false);
     }
     // `status` would run git inside submodules with their own config, and a submodule's
     // state says nothing about the project that contains it.
     let superproject = git(root, &["rev-parse", "--show-superproject-working-tree"])?;
-    if root.join(".gitmodules").exists() || !superproject.is_empty() {
-        return Some(MergeState::Unknown);
-    }
-    if is_long_lived(branch, base) {
-        return Some(MergeState::LongLived);
-    }
+    Some(!root.join(".gitmodules").exists() && superproject.is_empty())
+}
+
+fn tree_state(root: &Path) -> Option<Tree> {
     // Set the mode here: `status.showUntrackedFiles=no` would hide unfinished work.
     let status = [
         "status",
@@ -223,14 +501,20 @@ fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
     let changes = git_with(root, &without_filters(root)?, &status)?;
     if !changes.is_empty() {
         return Some(if only_filtered_files(root, &changes) {
-            MergeState::FiltersNotRun
+            Tree::FiltersNotRun
         } else {
-            MergeState::Dirty
+            Tree::Dirty
         });
     }
-    if hides_changes(root)? {
-        return Some(MergeState::Unknown);
-    }
+    Some(if hides_changes(root)? {
+        Tree::Unknown
+    } else {
+        Tree::Clean
+    })
+}
+
+/// For a clean checkout.
+fn merge_state(root: &Path, base: &str, branch: &str) -> Option<MergeState> {
     let base = format!("refs/remotes/{base}");
     let ahead = git(root, &["rev-list", "--count", &format!("{base}..HEAD")])?;
     if ahead != "0" {
@@ -332,6 +616,61 @@ fn names_branch(subject: &str, branch: &str) -> bool {
 /// hold a project of its own, about which the checkout says nothing.
 pub fn is_tracked(project: &Path) -> bool {
     git_bytes(project, &[], &["ls-files", "--", "."]).is_some_and(|o| !o.is_empty())
+}
+
+/// The files in a folder that git tracks, or that it neither tracks nor ignores: more than
+/// build output. Only their number and a fingerprint, because there can be very many.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFiles {
+    count: usize,
+    /// Of their names, and of which of the tracked ones are changed.
+    fingerprint: u64,
+}
+
+impl GitFiles {
+    pub fn any(&self) -> bool {
+        self.count > 0
+    }
+}
+
+/// What the checkout around `artifact` knows about files in it. `None` if git cannot tell.
+pub fn files_in(artifact: &Path) -> Option<GitFiles> {
+    let project = artifact.parent()?;
+    let name = artifact.file_name()?.to_str()?;
+    let list = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        name,
+    ];
+    let files = git_bytes(project, &[], &list)?;
+    let count = files.split(|b| *b == 0).filter(|f| !f.is_empty()).count();
+    // Usually everything is ignored, and there is nothing more to ask.
+    let changes = if count == 0 {
+        Vec::new()
+    } else {
+        let status = [
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=dirty",
+            "--",
+            name,
+        ];
+        git_bytes(project, &without_filters(project)?, &status)?
+    };
+    // FNV-1a: `apply` may be another build than the one that made the plan.
+    let fingerprint = files
+        .iter()
+        .chain(&changes)
+        .fold(0xcbf2_9ce4_8422_2325, |h: u64, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    Some(GitFiles { count, fingerprint })
 }
 
 /// True only when `project` is positively known to be part of a merged checkout.
@@ -453,6 +792,215 @@ pub(crate) mod tests {
 
         run(&d, &["update-ref", "-d", "refs/remotes/origin/main"]);
         assert_eq!(state(), MergeState::Unknown);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn finds_the_branches_a_pull_request_could_come_from() {
+        let refs = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|n| format!("refs/remotes/{n}")).collect()
+        };
+        let base = RemoteRefs {
+            branch: Some("topic".into()),
+            default: Some("refs/remotes/origin/main".into()),
+            main_remote: "origin".into(),
+            remotes: ["origin", "me"]
+                .map(|r| {
+                    let mut specs = vec![format!("+refs/heads/*:refs/remotes/{r}/*")];
+                    specs.push(format!("+refs/pull/*/head:refs/remotes/{r}-pr/*"));
+                    (r.to_string(), specs)
+                })
+                .into(),
+            ..RemoteRefs::default()
+        };
+        let follow = |remote: &str, there: &str| vec![(remote.to_string(), there.to_string())];
+        // (what git knows, branches besides the own one, all of them?)
+        for (case, facts, want, complete) in [
+            ("nowhere", base.clone(), vec![], true),
+            (
+                "same name",
+                RemoteRefs {
+                    all: refs(&["origin/main", "origin/topic"]),
+                    at_head: refs(&["origin/topic"]),
+                    containing: refs(&["origin/topic", "origin/child"]),
+                    ..base.clone()
+                },
+                vec![],
+                true,
+            ),
+            (
+                "follows another name",
+                RemoteRefs {
+                    configured: follow("origin", "refs/heads/alias"),
+                    ..base.clone()
+                },
+                vec!["origin alias"],
+                true,
+            ),
+            (
+                "started from the default branch",
+                RemoteRefs {
+                    configured: follow("origin", "refs/heads/main"),
+                    ..base.clone()
+                },
+                vec![],
+                true,
+            ),
+            (
+                "follows a pull request",
+                RemoteRefs {
+                    configured: follow("origin", "refs/pull/1/head"),
+                    ..base.clone()
+                },
+                vec![],
+                false,
+            ),
+            (
+                "pushed to a URL",
+                RemoteRefs {
+                    configured: follow("https://github.com/you/r", "refs/heads/topic"),
+                    ..base.clone()
+                },
+                vec!["https://github.com/you/r topic"],
+                true,
+            ),
+            (
+                "pushed to a fork",
+                RemoteRefs {
+                    all: refs(&["origin/main", "me/topic"]),
+                    at_head: refs(&["me/topic"]),
+                    containing: refs(&["me/topic"]),
+                    ..base.clone()
+                },
+                vec!["me topic"],
+                true,
+            ),
+            (
+                "git push origin HEAD:alias",
+                RemoteRefs {
+                    at_head: refs(&["origin/alias"]),
+                    containing: refs(&["origin/alias"]),
+                    ..base.clone()
+                },
+                vec!["origin alias"],
+                true,
+            ),
+            (
+                "the same without a branch",
+                RemoteRefs {
+                    branch: None,
+                    at_head: refs(&["origin/alias"]),
+                    containing: refs(&["origin/alias"]),
+                    ..base.clone()
+                },
+                vec!["origin alias"],
+                true,
+            ),
+            (
+                "someone added to the alias",
+                RemoteRefs {
+                    all: refs(&["origin/topic", "origin/alias"]),
+                    containing: refs(&["origin/alias"]),
+                    ..base.clone()
+                },
+                vec!["origin alias"],
+                true,
+            ),
+            (
+                "too many could be it",
+                RemoteRefs {
+                    containing: refs(&["me/1", "me/2", "me/3", "me/4", "me/5", "me/6"]),
+                    ..base.clone()
+                },
+                vec!["me 1", "me 2", "me 3", "me 4"],
+                false,
+            ),
+            (
+                "landed, so every newer branch has it",
+                RemoteRefs {
+                    containing: refs(&["origin/main", "origin/a", "origin/b"]),
+                    ..base.clone()
+                },
+                vec![],
+                true,
+            ),
+            (
+                "only in a pull request",
+                RemoteRefs {
+                    at_head: refs(&["origin-pr/7"]),
+                    containing: refs(&["origin-pr/7"]),
+                    ..base.clone()
+                },
+                vec![],
+                false,
+            ),
+            (
+                "a ref of no known remote",
+                RemoteRefs {
+                    at_head: refs(&["gone/topic", "origin/topic"]),
+                    containing: refs(&["gone/topic", "origin/topic"]),
+                    ..base.clone()
+                },
+                vec![],
+                false,
+            ),
+        ] {
+            let (heads, all) = facts.heads();
+            let own = heads.iter().filter(|h| h.own).count();
+            assert_eq!(own, facts.branch.iter().count(), "{case}");
+            let others: Vec<String> = heads
+                .iter()
+                .filter(|h| !h.own)
+                .map(|h| format!("{} {}", h.remote, h.branch))
+                .collect();
+            assert_eq!(
+                (others, all),
+                (want.iter().map(|s| s.to_string()).collect(), complete),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_where_a_checkout_was_pushed() {
+        let d = repo("pushed");
+        let found = || {
+            let p = pushed(&d, &inspect(&d)).unwrap();
+            let mut v: Vec<String> = p
+                .heads
+                .iter()
+                .map(|h| format!("{} {}", h.remote.join(","), h.branch))
+                .collect();
+            v.sort();
+            (v, p.complete)
+        };
+        let all = |v: &[&str]| (v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), true);
+        assert!(pushed(&d, &inspect(&d)).is_none());
+        run(&d, &["remote", "add", "origin", "https://h.example/o/r"]);
+        assert_eq!(found(), all(&["https://h.example/o/r topic"]));
+
+        // `git push origin HEAD:alias` leaves only this behind.
+        run(&d, &["update-ref", "refs/remotes/origin/alias", "topic"]);
+        let own = "https://h.example/o/r topic";
+        assert_eq!(found(), all(&["https://h.example/o/r alias", own]));
+        run(&d, &["update-ref", "-d", "refs/remotes/origin/alias"]);
+
+        run(&d, &["remote", "add", "me", "https://h.example/me/r"]);
+        run(&d, &["config", "branch.topic.pushRemote", "me"]);
+        assert_eq!(found(), all(&["https://h.example/me/r topic", own]));
+        run(&d, &["config", "--unset", "branch.topic.pushRemote"]);
+        run(&d, &["config", "branch.topic.remote", "origin"]);
+        run(&d, &["config", "branch.topic.merge", "refs/heads/other"]);
+        assert_eq!(found(), all(&["https://h.example/o/r other", own]));
+        run(&d, &["config", "branch.topic.merge", "refs/heads/topic"]);
+        run(
+            &d,
+            &["config", "remote.origin.pushurl", "https://h.example/me/r"],
+        );
+        assert_eq!(
+            found(),
+            all(&["https://h.example/me/r,https://h.example/o/r topic"])
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 
