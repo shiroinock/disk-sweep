@@ -191,7 +191,20 @@ fn changed(
             let then = basis.and_then(|b| b.git_files.as_ref());
             outlook::new_files(then, artifact.git_files.as_ref()).map(str::to_string)
         };
-        return work.map(|w| format!("checkout {w}")).or_else(files);
+        // With nothing to compare with, not knowing now is not the same as nothing new.
+        let unclear = || {
+            let git_tells = artifact.git_files.is_some()
+                && artifact
+                    .git
+                    .as_ref()
+                    .is_some_and(|g| g.uncommitted.is_some() && g.unpushed.is_some());
+            (basis.is_some_and(|b| b.git_not_asked) && !git_tells)
+                .then(|| outlook::GIT_NOT_ASKED_BEFORE.to_string())
+        };
+        return work
+            .map(|w| format!("checkout {w}"))
+            .or_else(files)
+            .or_else(unclear);
     }
     // Caches can be chosen by their rule whatever the outlook says.
     if item.verdict.is_some_and(|v| v != Verdict::Delete) && !is_project(&item.rule_id) {

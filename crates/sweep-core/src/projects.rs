@@ -128,6 +128,10 @@ pub struct ProjectArtifact {
     /// What the checkout knows about files in the artifact. Filled in by [`judge`].
     #[serde(skip)]
     pub git_files: Option<GitFiles>,
+    /// git was kept from looking, because it could open a protected location. Filled in by
+    /// [`judge`].
+    #[serde(skip)]
+    pub git_not_asked: bool,
     /// State of the checkout. Filled in by [`judge`]; `None` outside git.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<GitInfo>,
@@ -387,6 +391,7 @@ fn describe(
         other_filesystem: m.other_filesystem,
         repository_inside: m.repository,
         git_files: None,
+        git_not_asked: false,
         git: None,
         host: None,
     };
@@ -444,6 +449,7 @@ fn judge_with(
         })
         .collect();
     v.par_iter_mut().zip(&roots).for_each(|(a, r)| {
+        a.git_not_asked = git::is_out_of_reach(guard, &a.project);
         if let Some((git, said)) = r.as_ref().and_then(|r| info.get(r)) {
             let tracked = git::is_tracked(guard, &a.project);
             a.git = Some(seen_from_project(git.clone(), tracked));
@@ -480,6 +486,10 @@ pub struct Basis {
     #[serde(default)]
     pub git_files: Option<GitFiles>,
     pub git: Option<GitInfo>,
+    /// git was kept from looking, so `git` and `git_files` say nothing. Plans from before this
+    /// was recorded do not have it; git was always asked for those.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_not_asked: bool,
     pub host: Option<HostInfo>,
 }
 
@@ -491,6 +501,7 @@ impl Basis {
             dirs_modified_ns: a.dirs_modified_ns,
             git_files: a.git_files.clone(),
             git: a.git.clone(),
+            git_not_asked: a.git_not_asked,
             host: a.host.clone(),
         }
     }

@@ -70,22 +70,28 @@ pub fn parse_rules(src: &str, origin: &str) -> Result<Vec<Rule>> {
     Ok(f.rules)
 }
 
+/// The rule packs in `dir`, in the order they are read. Fails if `dir` or one of them, which may
+/// be a link, is off limits: leaving one out could drop a rule that keeps something.
+pub fn rule_files(guard: &Guard, dir: &Path) -> Result<Vec<PathBuf>, Blocked> {
+    let Ok(rd) = guard.enter(dir)?.read_dir(dir) else {
+        return Ok(Vec::new());
+    };
+    let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    files.retain(|f| f.extension().is_some_and(|e| e == "toml"));
+    files.sort();
+    for f in &files {
+        guard.enter(f)?;
+    }
+    Ok(files)
+}
+
 pub fn load_rules(guard: &Guard, extra_dirs: &[PathBuf]) -> Result<Vec<Rule>> {
     let mut out = Vec::new();
     for (name, src) in BUILTIN {
         out.extend(parse_rules(src, name)?);
     }
     for dir in extra_dirs {
-        let Ok(rd) = guard.enter(dir)?.read_dir(dir) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-        files.sort();
-        for f in files
-            .into_iter()
-            .filter(|f| f.extension().map(|e| e == "toml").unwrap_or(false))
-        {
-            guard.enter(&f)?;
+        for f in rule_files(guard, dir)? {
             let src = guard.read_to_string(&f)?;
             out.extend(parse_rules(&src, &f.to_string_lossy())?);
         }
@@ -126,10 +132,11 @@ fn version_key(name: &str) -> (String, Vec<u64>) {
     (base.to_string(), nums)
 }
 
-fn drop_latest(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+/// Splits off the newest of each group: (the older ones, the newest ones).
+fn split_latest(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     use std::collections::BTreeMap;
     let mut groups: BTreeMap<String, Vec<(Vec<u64>, PathBuf)>> = BTreeMap::new();
-    for p in paths.drain(..) {
+    for p in paths {
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -137,13 +144,13 @@ fn drop_latest(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
         let (base, ver) = version_key(&name);
         groups.entry(base).or_default().push((ver, p));
     }
-    let mut out = Vec::new();
+    let (mut older, mut newest) = (Vec::new(), Vec::new());
     for (_, mut v) in groups {
         v.sort();
-        v.pop();
-        out.extend(v.into_iter().map(|(_, p)| p));
+        newest.extend(v.pop().map(|(_, p)| p));
+        older.extend(v.into_iter().map(|(_, p)| p));
     }
-    out
+    (older, newest)
 }
 
 /// Existing paths for a pattern without `~`. `blocked` gets those that were not looked at.
@@ -373,14 +380,25 @@ impl<'a> GlobWalk<'a> {
     }
 }
 
-/// Expand every rule against every home and return matching existing paths, and those that
-/// were not looked at.
-pub fn matches(
+/// An existing path that a rule is about.
+struct Match {
+    path: PathBuf,
+    home: PathBuf,
+    /// The newest version among those that could be looked at. A newer one may be in what was
+    /// left out, and then the rule would be about this one too.
+    maybe_latest: bool,
+}
+
+/// Expand a rule against every home and return matching existing paths, and those that were not
+/// looked at. Nothing is expanded in `closed`, homes that are off limits as a whole; they still
+/// count as homes.
+fn matches(
     guard: &Guard,
     rule: &Rule,
     homes: &[PathBuf],
-) -> (Vec<(PathBuf, PathBuf)>, Vec<Blocked>) {
-    let mut left_out = Vec::new();
+    closed: &[&PathBuf],
+) -> (Vec<Match>, Vec<Blocked>) {
+    let mut all_left_out = Vec::new();
     let excludes: Vec<glob::Pattern> = rule
         .exclude
         .iter()
@@ -389,10 +407,15 @@ pub fn matches(
     let mut out = Vec::new();
     for home in homes {
         for pat in &rule.paths {
-            if !pat.starts_with("~/") && home != &homes[0] {
+            if pat.starts_with("~/") {
+                if closed.contains(&home) {
+                    continue;
+                }
+            } else if home != &homes[0] {
                 continue; // absolute paths are expanded once
             }
             let expanded = expand(pat, home);
+            let mut left_out = Vec::new();
             let mut found = expand_glob(guard, &expanded, &mut |b| left_out.push(b));
             found.retain(|p| {
                 let name = p
@@ -401,13 +424,25 @@ pub fn matches(
                     .unwrap_or_default();
                 !excludes.iter().any(|e| e.matches(&name))
             });
+            let mut newest = Vec::new();
             if rule.keep_latest {
-                found = drop_latest(found);
+                (found, newest) = split_latest(found);
+                // Otherwise it is certain that the rule leaves these alone.
+                if left_out.is_empty() {
+                    newest.clear();
+                }
             }
-            out.extend(found.into_iter().map(|p| (p, home.clone())));
+            let found = found.into_iter().map(|p| (p, false));
+            let newest = newest.into_iter().map(|p| (p, true));
+            out.extend(found.chain(newest).map(|(path, maybe_latest)| Match {
+                path,
+                home: home.clone(),
+                maybe_latest,
+            }));
+            all_left_out.extend(left_out);
         }
     }
-    (out, left_out)
+    (out, all_left_out)
 }
 
 pub struct Evaluation {
@@ -430,45 +465,40 @@ pub fn evaluate(
         .collect();
 
     // Homes that are off limits as a whole are one entry each, not one per rule.
-    let homes: Vec<PathBuf> = homes
-        .iter()
-        .filter(|h| guard.enter(h).is_ok())
-        .cloned()
-        .collect();
-    // Rules without `~` do not need a home.
-    let no_home = [PathBuf::from("/")];
+    let closed: Vec<&PathBuf> = homes.iter().filter(|h| guard.enter(h).is_err()).collect();
     let mut protected: Vec<PathBuf> = Vec::new();
-    let mut jobs: Vec<(&Rule, PathBuf, PathBuf)> = Vec::new();
+    let mut jobs: Vec<(&Rule, Match)> = Vec::new();
     for r in active {
-        let (found, left_out) = if homes.is_empty() {
-            let mut r = r.clone();
-            r.paths.retain(|p| !p.starts_with("~/"));
-            matches(guard, &r, &no_home)
-        } else {
-            matches(guard, r, &homes)
-        };
+        let (found, left_out) = matches(guard, r, homes, &closed);
         if r.action == Action::Keep {
-            protected.extend(found.iter().map(|(p, _)| p.clone()));
+            // Including what would not be kept if there is a newer version in what was left out.
+            protected.extend(found.iter().map(|m| m.path.clone()));
             // Kept, whether or not there is anything.
             protected.extend(left_out.iter().map(|b| b.path.clone()));
         }
         for b in left_out {
             guard.leave_out(&b.path, b.place, Some(&r.id));
         }
-        jobs.extend(found.into_iter().map(|(p, h)| (r, p, h)));
+        jobs.extend(found.into_iter().map(|m| (r, m)));
     }
     protected.sort();
     protected.dedup();
 
     let mut candidates: Vec<Candidate> = jobs
         .par_iter()
-        .filter_map(|(rule, path, home)| {
+        .filter_map(|(rule, found)| {
+            let Match { path, home, .. } = found;
             let m = measure(&guard.enter(path).ok()?);
             let bytes = m.bytes;
             let shields_protected =
                 rule.action == Action::Delete && protected.iter().any(|p| p.starts_with(path));
             let status = if rule.action == Action::Keep || shields_protected {
                 CandidateStatus::Protected
+            } else if found.maybe_latest {
+                // Listed all the same, so that no later rule takes it for its own.
+                CandidateStatus::Unreadable {
+                    hint: outlook::MAYBE_LATEST.into(),
+                }
             } else if m.protected {
                 CandidateStatus::Unreadable {
                     hint: outlook::PROTECTED.into(),
@@ -826,7 +856,8 @@ mod tests {
         .into_iter()
         .map(PathBuf::from)
         .collect();
-        let mut dropped: Vec<String> = drop_latest(v)
+        let mut dropped: Vec<String> = split_latest(v)
+            .0
             .into_iter()
             .map(|p| p.display().to_string())
             .collect();

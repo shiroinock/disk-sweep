@@ -3,8 +3,8 @@
 //! Runs the rules of macOS on a made-up home. On Linux the kernel reports every folder that is
 //! opened, whoever opens it, so this also covers `git` and code that forgot the guard.
 
-use crate::{ops, setup};
-use serde_json::Value;
+use crate::{mcp, ops, setup};
+use serde_json::{json, Value};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -723,6 +723,222 @@ fn work_that_git_cannot_show_is_not_deleted() {
         }
     }
     assert!(target.exists());
+}
+
+/// The build output of a linked worktree, named for the plan. Whatever happens to its
+/// repository, no more is deleted than on a system without protected locations.
+#[test]
+fn worktrees_that_change_after_the_plan() {
+    if !isolated("worktrees_that_change_after_the_plan") {
+        return;
+    }
+    struct Elsewhere(FakeMac);
+    impl Platform for Elsewhere {
+        fn name(&self) -> &'static str {
+            "elsewhere"
+        }
+        fn os(&self) -> Os {
+            Os::Other
+        }
+        fn home(&self) -> PathBuf {
+            self.0.home()
+        }
+        fn volume(&self, _: &Path) -> Option<VolumeInfo> {
+            None
+        }
+        fn running(&self) -> Running {
+            Running::default()
+        }
+    }
+    let f = Fake::new("moved");
+    let other = Elsewhere(FakeMac {
+        home: f.mac.home.clone(),
+    });
+    let file = f.dir.join("plan.json");
+    let wt = f.home("work/wt");
+    let target = wt.join("target");
+    // Whether it is deleted: (how it was planned and applied, deleted).
+    let run = |repo: &str, change: &str, old_plan: bool, p: &dyn Platform, include: bool| {
+        let _ = std::fs::remove_dir_all(f.home("work"));
+        let main = f.home(repo);
+        let _ = std::fs::remove_dir_all(&main);
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, "init -q -b main");
+        std::fs::write(main.join(".gitignore"), "target\n").unwrap();
+        std::fs::write(main.join("Cargo.toml"), "").unwrap();
+        git(&main, "add .");
+        git(&main, "commit -q -m init");
+        git(&main, "update-ref refs/remotes/origin/main main");
+        git(&main, &format!("worktree add -q {} -b wt", wt.display()));
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        let plan = |include_protected| {
+            let args = ops::PlanArgs {
+                target: f.target(include_protected),
+                selection: Selection {
+                    paths: vec![target.clone()],
+                    ..Default::default()
+                },
+                project_roots: vec![f.home("work")],
+                out: Some(file.clone()),
+                ..Default::default()
+            };
+            assert_eq!(ops::make_plan(p, &args).unwrap()["items"], 1);
+        };
+        plan(false);
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let basis = saved["items"][0]["basis"].as_object_mut().unwrap();
+        let recorded = basis.remove("git_not_asked");
+        let is_out = p.os() == Os::MacOs && repo.starts_with("Documents");
+        assert_eq!(recorded, is_out.then_some(Value::Bool(true)));
+        if old_plan {
+            std::fs::write(&file, saved.to_string()).unwrap();
+        }
+        match change {
+            "" => {}
+            "repository moved" => {
+                let to = f.home("moved");
+                let _ = std::fs::remove_dir_all(&to);
+                std::fs::rename(&main, to).unwrap();
+            }
+            "no .git" => std::fs::remove_file(wt.join(".git")).unwrap(),
+            "new file" => std::fs::write(wt.join("new.rs"), "").unwrap(),
+            "commit" => git(&wt, "commit -q --allow-empty -m more"),
+            _ => unreachable!(),
+        }
+        let v = ops::apply(p, &file, false, &f.target(include)).unwrap();
+        let removed = v["removed"].as_array().unwrap().len() == 1;
+        assert_eq!(removed, !target.exists());
+        (removed, v["skipped"][0]["reason"].to_string())
+    };
+    for (change, expected) in [
+        ("", true),
+        ("repository moved", false),
+        ("no .git", false),
+        ("new file", false),
+        ("commit", false),
+    ] {
+        // Out in the open the guard makes no difference.
+        for p in [&other as &dyn Platform, &f.mac] {
+            for include in [false, true] {
+                let (removed, why) = run("open/main", change, false, p, include);
+                assert_eq!(removed, expected, "{change}, {}: {why}", p.name());
+            }
+        }
+        let (removed, _) = run("Documents/moving", change, false, &other, false);
+        assert_eq!(removed, expected, "{change}");
+        let (removed, why) = run("Documents/moving", change, false, &f.mac, true);
+        assert_eq!(removed, expected, "{change}: {why}");
+        if change == "repository moved" {
+            assert!(why.contains("not asked when the plan was made"), "{why}");
+        }
+        // Without the flag git is never asked.
+        let (removed, _) = run("Documents/moving", change, false, &f.mac, false);
+        assert!(!removed, "{change}");
+    }
+    // A plan without the record is judged as before.
+    assert!(run("Documents/moving", "repository moved", true, &f.mac, true).0);
+}
+
+/// `git rev-parse --show-superproject-working-tree` looks at the repository around a checkout.
+#[test]
+fn repositories_around_a_checkout() {
+    if !isolated("repositories_around_a_checkout") {
+        return;
+    }
+    let f = Fake::new("around");
+    let outer = f.home("code/outer");
+    let inner = outer.join("sub/inner");
+    std::fs::create_dir_all(inner.join("target")).unwrap();
+    std::fs::write(inner.join("Cargo.toml"), "").unwrap();
+    git(&inner, "init -q -b topic");
+    git(&inner, "add Cargo.toml");
+    let theirs = f.home("Documents/main/.git");
+    let include = format!("[include]\n\tpath = {}/config\n", theirs.display());
+    let has_remote = |what: &str| {
+        let v = f.projects(Some(inner.clone()), false).unwrap();
+        f.assert_untouched(what);
+        v["artifacts"][0]["git"]["has_remote"].clone()
+    };
+    let (asked, not_asked) = (Value::Bool(false), Value::Null);
+    assert_eq!(has_remote("nothing around it"), asked);
+
+    let dot_git = outer.join(".git");
+    symlink(&theirs, &dot_git).unwrap();
+    assert_eq!(has_remote("a link"), not_asked);
+    // Nothing tells of the uncommitted files, so a plan must not be carried out either.
+    let target = inner.join("target");
+    let v = f.plan(|a| {
+        a.selection.paths = vec![target.clone()];
+        a.project_roots = vec![inner.clone()];
+    });
+    assert_eq!(v.unwrap()["items"], 1);
+    let file = f.dir.join("plan.json");
+    let v = ops::apply(&f.mac, &file, false, &f.target(false)).unwrap();
+    assert_eq!(v["removed"].as_array().unwrap().len(), 0, "{v}");
+    f.assert_untouched("apply");
+    std::fs::remove_file(&dot_git).unwrap();
+
+    std::fs::write(&dot_git, format!("gitdir: {}\n", theirs.display())).unwrap();
+    assert_eq!(has_remote("a file"), not_asked);
+    std::fs::remove_file(&dot_git).unwrap();
+
+    git(&outer, "init -q -b topic");
+    assert_eq!(has_remote("a repository in the open"), asked);
+    let config = std::fs::read_to_string(dot_git.join("config")).unwrap();
+    std::fs::write(dot_git.join("config"), format!("{config}{include}")).unwrap();
+    assert_eq!(has_remote("its settings"), not_asked);
+    // git passes over a folder that is only called `.git`.
+    std::fs::create_dir_all(outer.join("sub/.git")).unwrap();
+    assert_eq!(has_remote("further up"), not_asked);
+    std::fs::remove_dir_all(outer.join("sub/.git")).unwrap();
+    // The closest one counts, also without a checkout.
+    git(&outer.join("sub"), "init -q --bare");
+    assert_eq!(has_remote("a bare repository"), asked);
+    std::fs::write(outer.join("sub/config"), include).unwrap();
+    assert_eq!(has_remote("settings of a bare repository"), not_asked);
+}
+
+#[test]
+fn rule_packs_that_are_links() {
+    if !isolated("rule_packs_that_are_links") {
+        return;
+    }
+    let f = Fake::new("packs");
+    let plan = f.plan(|a| {
+        a.target.include_protected = true;
+        a.selection.rule_ids = vec!["pip-cache".into()];
+    });
+    let command = plan.unwrap()["apply_command"].to_string();
+    assert!(!command.contains("--include-protected"), "{command}");
+    let file = f.dir.join("plan.json");
+    let needed = || ops::apply_command(&f.mac, &file, false).ends_with(" --include-protected");
+    assert!(!needed());
+
+    let rules = f.home(".config/disk-sweep/rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(rules.join("a.toml"), "").unwrap();
+    std::fs::write(f.home("Documents/own.toml"), "").unwrap();
+    // Not a rule pack, so nothing reads it.
+    symlink(f.home("Documents/own.toml"), rules.join("b.txt")).unwrap();
+    assert!(!needed());
+    symlink(f.home("Documents/own.toml"), rules.join("b.toml")).unwrap();
+    #[cfg(target_os = "linux")]
+    f.alarm.opened();
+    assert!(needed());
+    let e = ops::apply(&f.mac, &file, true, &f.target(false)).unwrap_err();
+    assert!(e.to_string().contains("not touched"), "{e}");
+    f.assert_untouched("apply");
+
+    // Every tool that can refuse for this reason takes what the refusal advises.
+    let call = |args| mcp::call(&f.mac, "rules", args, false);
+    let e = call(json!({})).unwrap_err().to_string();
+    assert!(e.contains("MCP: include_protected"), "{e}");
+    f.assert_untouched("rules");
+    assert!(call(json!({"include_protected": true})).is_ok());
+    for tool in mcp::tools(true).as_array().unwrap() {
+        let takes = &tool["inputSchema"]["properties"]["include_protected"];
+        assert_eq!(takes["type"], "boolean", "{}", tool["name"]);
+    }
 }
 
 #[test]

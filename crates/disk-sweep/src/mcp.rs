@@ -6,6 +6,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use sweep_core::platform::Platform;
 
 const PROTOCOL: &str = "2025-06-18";
 
@@ -30,7 +31,7 @@ fn schema(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
 }
 
-fn tools(allow_apply: bool) -> Value {
+pub(crate) fn tools(allow_apply: bool) -> Value {
     let scan_props = json!({
         "depth": {"type": "integer", "description": "Levels of children to return (default 2)."},
         "top": {"type": "integer", "description": "Children kept per level (default 15)."},
@@ -100,7 +101,7 @@ fn tools(allow_apply: bool) -> Value {
         }), &[]), "annotations": {"readOnlyHint": true}}),
         json!({"name": "make_plan", "description": "Freeze a deletion plan to a file. Deletes nothing. Without rule_ids or paths it takes only what the outlook advises to delete; `excluded` lists the rest with the reason. Returns the list and the exact command for the human to apply it.", "inputSchema": schema(plan_props, &[])}),
         json!({"name": "doctor", "description": "Check the installation: version, binary path, Full Disk Access, scan index, and which agents have the skill and MCP server set up.", "inputSchema": schema(json!({"include_protected": include_protected()}), &[]), "annotations": {"readOnlyHint": true}}),
-        json!({"name": "rules", "description": "List the rule packs that classify locations.", "inputSchema": schema(json!({}), &[]), "annotations": {"readOnlyHint": true}}),
+        json!({"name": "rules", "description": "List the rule packs that classify locations.", "inputSchema": schema(json!({"include_protected": include_protected()}), &[]), "annotations": {"readOnlyHint": true}}),
     ];
     list.push(json!({"name": "apply_plan", "description": if allow_apply {
         "Apply a plan file. Works out every item's outlook again and skips what is no longer to be deleted, with the reason. dry_run defaults to true; pass dry_run=false only after the human approved this exact plan."
@@ -110,9 +111,7 @@ fn tools(allow_apply: bool) -> Value {
     Value::Array(list)
 }
 
-fn call(name: &str, args: Value, allow_apply: bool) -> Result<Value> {
-    let p = ops::platform();
-    let p = p.as_ref();
+pub(crate) fn call(p: &dyn Platform, name: &str, args: Value, allow_apply: bool) -> Result<Value> {
     let include_protected = args
         .get("include_protected")
         .and_then(|v| v.as_bool())
@@ -130,7 +129,13 @@ fn call(name: &str, args: Value, allow_apply: bool) -> Result<Value> {
         }
         "projects" => ops::projects(p, &serde_json::from_value(args)?),
         "make_plan" => ops::make_plan(p, &serde_json::from_value(args)?),
-        "rules" => ops::list_rules(p, &Default::default()),
+        "rules" => ops::list_rules(
+            p,
+            &ops::TargetArgs {
+                include_protected,
+                ..Default::default()
+            },
+        ),
         "doctor" => crate::setup::doctor(p, include_protected),
         "apply_plan" => {
             let file = PathBuf::from(
@@ -207,14 +212,16 @@ pub fn serve(allow_apply: bool) -> Result<()> {
                     .unwrap_or("")
                     .to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match call(&name, args, allow_apply) {
-                    Ok(v) => {
-                        json!({"content": [{"type": "text", "text": v.to_string()}], "structuredContent": v})
-                    }
-                    Err(e) => {
-                        json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true})
-                    }
-                })
+                Ok(
+                    match call(ops::platform().as_ref(), &name, args, allow_apply) {
+                        Ok(v) => {
+                            json!({"content": [{"type": "text", "text": v.to_string()}], "structuredContent": v})
+                        }
+                        Err(e) => {
+                            json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true})
+                        }
+                    },
+                )
             }
             _ => Err((-32601, format!("method not found: {method}"))),
         };

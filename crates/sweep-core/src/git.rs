@@ -103,7 +103,11 @@ fn may_run(guard: &Guard, dir: &Path) -> bool {
         return *known;
     }
     let ok = match &root {
-        Some(root) => !guard.has_places_below(root) && repository_is_open(guard, root),
+        Some(root) => {
+            !guard.has_places_below(root)
+                && repository_is_open(guard, root, root.join(".git"))
+                && repositories_above_are_open(guard, root)
+        }
         None => user_config_is_open(&Settings {
             guard,
             root: Path::new("/"),
@@ -116,19 +120,41 @@ fn may_run(guard: &Guard, dir: &Path) -> bool {
 
 /// git also finds repositories that have no checkout. They are of no use here.
 fn in_bare_repository(guard: &Guard, dir: &Path) -> bool {
-    guard.canonicalize(dir).is_ok_and(|real| {
-        real.ancestors().any(|d| {
-            ["HEAD", "objects", "refs"]
-                .iter()
-                .all(|f| std::fs::symlink_metadata(d.join(f)).is_ok())
-        })
-    })
+    guard
+        .canonicalize(dir)
+        .is_ok_and(|real| real.ancestors().any(looks_like_repository))
+}
+
+fn looks_like_repository(dir: &Path) -> bool {
+    ["HEAD", "objects", "refs"]
+        .iter()
+        .all(|f| std::fs::symlink_metadata(dir.join(f)).is_ok())
+}
+
+/// `rev-parse --show-superproject-working-tree` starts git above `root`, where that opens the
+/// next repository it finds. It only lists the index there, so folders below do not matter.
+fn repositories_above_are_open(guard: &Guard, root: &Path) -> bool {
+    for dir in root.ancestors().skip(1) {
+        let dot_git = dir.join(".git");
+        if has_dot_git(guard, dir) {
+            if !repository_is_open(guard, dir, dot_git.clone()) {
+                return false;
+            }
+            // git goes on above a folder that only has the name, but not above such a file.
+            if !dot_git.is_dir() || looks_like_repository(&dot_git) {
+                return true;
+            }
+        }
+        if looks_like_repository(dir) {
+            return repository_is_open(guard, dir, dir.to_path_buf());
+        }
+    }
+    true
 }
 
 /// Whether the repository of the checkout, what it borrows from, and the settings that apply
-/// to it can be read.
-fn repository_is_open(guard: &Guard, root: &Path) -> bool {
-    let dot_git = root.join(".git");
+/// to it can be read. `dot_git`: its directory, or the file that says where that is.
+fn repository_is_open(guard: &Guard, root: &Path, dot_git: PathBuf) -> bool {
     let points_to = |file: &Path, prefix: &str| {
         let text = guard.read_to_string(file).ok()?;
         let to = text.strip_prefix(prefix)?.trim_end().to_string();

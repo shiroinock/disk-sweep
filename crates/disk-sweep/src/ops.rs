@@ -449,7 +449,10 @@ fn needs_include(
     let look_inside = !guard.active();
     strict.active()
         && (is_out(plan_file)
-            || t.rules_dirs(p).last().is_some_and(|d| is_out(d))
+            // One pack that is off limits is enough for `apply` to stop.
+            || t.rules_dirs(p)
+                .last()
+                .is_some_and(|d| rules::rule_files(&strict, d).is_err())
             || plan
                 .items
                 .iter()

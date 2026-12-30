@@ -286,6 +286,11 @@ const OTHER_USER: Place = Place {
     what: "home of another user",
     why: Why::OtherUser,
 };
+/// Such as `/Users/.localized`, which every Mac has. Not opened, but not worth a report either.
+const BESIDE_HOMES: Place = Place {
+    what: "hidden entry beside the homes",
+    why: Why::OtherUser,
+};
 const NETWORK_DISK: Place = Place {
     what: "network disk",
     why: Why::Disk,
@@ -392,7 +397,11 @@ fn place_of(path: &[String], own: &[Vec<String>], more: &[Vec<String>]) -> Optio
         if users == "users" && user != "shared" {
             // Also right when `HOME` is a folder inside the real home.
             if !own.iter().any(|h| h.starts_with(&path[..2])) {
-                return Some(OTHER_USER);
+                return Some(if user.starts_with('.') {
+                    BESIDE_HOMES
+                } else {
+                    OTHER_USER
+                });
             }
             return find(in_home(), rest);
         }
@@ -469,7 +478,8 @@ impl Guard {
         if os == Os::MacOs && !include {
             // Both may be written by way of links. Being another user's is judged later.
             let real = |p: &Path, own: &[Vec<String>]| {
-                let place = |n: &[String]| place_of(n, own, &[]).filter(|p| *p != OTHER_USER);
+                let place =
+                    |n: &[String]| place_of(n, own, &[]).filter(|p| p.why != Why::OtherUser);
                 resolve(p, &place).ok().map(|r| names(&r))
             };
             let known = own.clone();
@@ -541,6 +551,9 @@ impl Guard {
     }
 
     pub fn leave_out(&self, path: &Path, place: Place, rule: Option<&str>) {
+        if place == BESIDE_HOMES {
+            return;
+        }
         let mut all = self.left_out.lock().unwrap();
         all.entry(path.to_path_buf())
             .or_insert_with(|| NotMeasured {
@@ -998,6 +1011,28 @@ pub(crate) mod tests {
         let all = Guard::new(Os::MacOs, &home, &[], true);
         assert!(all.enter(&d.join("docs")).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn hidden_entries_beside_homes_are_left_alone_without_a_word() {
+        let g = Guard::new(Os::MacOs, Path::new(HOME), &[], false);
+        for (path, reported) in [
+            ("/Users/.localized", false),
+            ("/System/Volumes/Data/Users/.localized", false),
+            ("/Users/.localized/x", false),
+            ("/Users/you", true),
+            ("/Users/they/.localized", true),
+            ("/Users/me/Documents/.localized", true),
+        ] {
+            let before = g.left_out().len();
+            assert!(g.enter(Path::new(path)).is_err(), "{path}");
+            assert_eq!(g.left_out().len() > before, reported, "{path}");
+        }
+        // The user's own home may have such a name.
+        let g = Guard::new(Os::MacOs, Path::new("/Users/.me"), &[], false);
+        assert!(g.enter(Path::new("/Users/.me/code")).is_ok());
+        assert!(g.enter(Path::new("/Users/.me/Desktop")).is_err());
+        assert_eq!(g.left_out().len(), 1);
     }
 
     #[test]
