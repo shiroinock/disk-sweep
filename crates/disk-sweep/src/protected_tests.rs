@@ -475,7 +475,7 @@ fn candidates_and_custom_rules() {
         if custom {
             assert_reported(&v, &[f.home("Documents/app"), f.home("code/docs/app")]);
             let whole = found.iter().find(|c| c["rule_id"] == "whole").unwrap();
-            assert_ne!(whole["status"]["state"], "ready", "{whole}");
+            assert_ne!(whole["status"]["state"], "unblocked", "{whole}");
         }
     }
     let mut t = f.target(true);
@@ -1091,7 +1091,7 @@ fn nothing_is_deleted_around_protected_locations() {
     let v = f.projects(Some(f.home("code/plain")), false).unwrap();
     assert_eq!(v["artifacts"][0]["status"]["state"], "unreadable", "{v}");
     assert_eq!(v["summary"]["blocked_by_running_apps"], "0 B", "{v}");
-    assert_eq!(v["summary"]["count"], 0, "{v}");
+    assert_eq!(v["summary"]["unblocked_count"], 0, "{v}");
     assert_eq!(plan(true)["items"], 1);
     let file = f.dir.join("plan.json");
     let v = ops::apply(&f.mac, &file, false, &f.target(false)).unwrap();

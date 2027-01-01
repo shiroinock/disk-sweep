@@ -511,7 +511,7 @@ pub fn evaluate(
             } else {
                 let apps = running.matches(&rule.blocked_by_apps, &rule.blocked_by_process);
                 if apps.is_empty() {
-                    CandidateStatus::Ready
+                    CandidateStatus::Unblocked
                 } else {
                     CandidateStatus::BlockedRunning { apps }
                 }

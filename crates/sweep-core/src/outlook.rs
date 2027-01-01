@@ -92,7 +92,7 @@ fn settled(c: &Candidate) -> Option<Decision> {
             return Some(keep(format!("in use by {}", apps.join(", "))))
         }
         CandidateStatus::Unreadable { .. } => return Some(ask("could not be read")),
-        CandidateStatus::Ready => {}
+        CandidateStatus::Unblocked => {}
     }
     if !c.regenerable {
         return Some(ask("cannot be rebuilt"));
@@ -148,8 +148,10 @@ pub fn for_cache(
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectFacts<'a> {
-    /// Days since the project was edited or its artifact was used, whichever is later.
-    pub unused_days: u64,
+    /// Days since the project changed.
+    pub idle_days: u64,
+    /// Days since its artifact was used; `None` if that could not be told.
+    pub artifact_unused_days: Option<u64>,
     /// From this many days on it counts as no longer used.
     pub stale_days: u64,
     /// Why part of it could not be looked at, and may have been used later than the rest.
@@ -245,8 +247,18 @@ pub fn for_project(c: &Candidate, f: &ProjectFacts) -> Outlook {
 }
 
 fn judge_project(f: &ProjectFacts) -> Decision {
-    let used = format!("last used {}", days(f.unused_days));
-    let stale = f.unused_days >= f.stale_days;
+    // The two can be far apart, so say which is which.
+    let used = format!(
+        "{}, project last changed {}",
+        match f.artifact_unused_days {
+            Some(d) => format!("build output last used {}", days(d)),
+            None => "nothing tells when the build output was last used".into(),
+        },
+        days(f.idle_days)
+    );
+    // Whichever is later counts.
+    let unused_days = f.idle_days.min(f.artifact_unused_days.unwrap_or(u64::MAX));
+    let stale = unused_days >= f.stale_days;
     // Without proof that the work is over, only age speaks for deleting.
     let unclear = |why: &str| {
         if stale {
@@ -350,7 +362,7 @@ mod tests {
             login_risk: LoginRisk::None,
             regenerable: true,
             action: Action::Delete,
-            status: CandidateStatus::Ready,
+            status: CandidateStatus::Unblocked,
             note: None,
             outlook: None,
             home: "/w".into(),
@@ -404,7 +416,8 @@ mod tests {
         let git = clean();
         let h = host(Answer::Yes, PullRequest::Merged);
         let facts = ProjectFacts {
-            unused_days: 999,
+            idle_days: 999,
+            artifact_unused_days: Some(999),
             stale_days: 0,
             unmeasured: None,
             git: Some(&git),
@@ -501,7 +514,8 @@ mod tests {
         for (i, (git, host, recent, stale)) in cases.iter().enumerate() {
             for (unused_days, want) in [(3, recent), (STALE_DAYS, stale)] {
                 let facts = ProjectFacts {
-                    unused_days,
+                    idle_days: unused_days,
+                    artifact_unused_days: Some(unused_days),
                     stale_days: STALE_DAYS,
                     unmeasured: None,
                     git: *git,
@@ -527,6 +541,29 @@ mod tests {
     }
 
     #[test]
+    fn the_lower_age_counts_and_both_are_named() {
+        let git = clean();
+        for (idle_days, artifact_unused_days, verdict, why) in [
+            (41, Some(1), Keep, "build output last used 1 day ago, project last changed 41 days ago"),
+            (26, Some(45), Keep, "build output last used 45 days ago, project last changed 26 days ago"),
+            (0, None, Keep, "nothing tells when the build output was last used, project last changed today"),
+            (41, Some(45), Delete, "build output last used 45 days ago, project last changed 41 days ago, and everything is on the remote"),
+        ] {
+            let facts = ProjectFacts {
+                idle_days,
+                artifact_unused_days,
+                stale_days: STALE_DAYS,
+                unmeasured: None,
+                git: Some(&git),
+                git_files: Some(false),
+                host: None,
+            };
+            let got = for_project(&cand(Kind::BuildArtifact), &facts);
+            assert_eq!((got.verdict, got.why.as_str()), (verdict, why));
+        }
+    }
+
+    #[test]
     fn finished_commit_only_covers_itself() {
         let mut git = clean();
         git.unpushed = Some(true);
@@ -546,7 +583,8 @@ mod tests {
         };
         for unused_days in [0, 999] {
             let facts = ProjectFacts {
-                unused_days,
+                idle_days: unused_days,
+                artifact_unused_days: Some(unused_days),
                 stale_days: STALE_DAYS,
                 unmeasured: Some(UNREADABLE),
                 git: Some(&merged),

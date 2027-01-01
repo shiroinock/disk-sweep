@@ -103,17 +103,16 @@ pub enum Action {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum CandidateStatus {
-    Ready,
+    /// None of the others was found. Whether to delete it is up to the
+    /// outlook, and `apply` has more reasons to refuse.
+    #[serde(alias = "ready")]
+    Unblocked,
     /// A related app is running: open files would not be freed and the app may misbehave.
-    BlockedRunning {
-        apps: Vec<String>,
-    },
+    BlockedRunning { apps: Vec<String> },
     /// Matched by a protect rule.
     Protected,
     /// Not readable with current privileges.
-    Unreadable {
-        hint: String,
-    },
+    Unreadable { hint: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,4 +133,19 @@ pub struct Candidate {
     pub outlook: Option<crate::outlook::Outlook>,
     /// Home directory this candidate belongs to.
     pub home: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn results_saved_with_the_old_state_name_can_still_be_read() {
+        for name in ["ready", "unblocked"] {
+            let v = serde_json::json!({ "state": name });
+            let status: CandidateStatus = serde_json::from_value(v).unwrap();
+            assert_eq!(status, CandidateStatus::Unblocked);
+            assert_eq!(serde_json::to_value(status).unwrap()["state"], "unblocked");
+        }
+    }
 }

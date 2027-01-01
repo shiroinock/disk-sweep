@@ -137,7 +137,8 @@ enum Cmd {
         root: Option<PathBuf>,
         #[arg(long, default_value_t = 6)]
         max_depth: usize,
-        /// Only projects untouched for this many days. Does not change what counts as unused.
+        /// Only projects that have not changed for this many days (`idle_days`). Their build output
+        /// may have been used since (`artifact_unused_days`). Does not lower what counts as unused.
         #[arg(long, default_value_t = 0)]
         min_idle_days: u64,
         /// Only clean checkouts whose branch was merged into origin's default branch.
@@ -157,7 +158,7 @@ enum Cmd {
         #[command(flatten)]
         target: TargetFlags,
         /// Include this rule ID (repeatable); of `project:` rules only what the outlook
-        /// advises to delete. Default: every ready, regenerable,
+        /// advises to delete. Default: every unblocked, regenerable,
         /// sign-in-safe item whose outlook is `delete`.
         #[arg(long = "rule")]
         rule_ids: Vec<String>,
