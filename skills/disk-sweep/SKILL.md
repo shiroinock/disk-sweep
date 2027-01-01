@@ -34,7 +34,7 @@ description: Free disk space safely with the disk-sweep CLI. Use when the user a
 4. **Decide with the human.** Start from each item's `outlook`: `verdict` is `keep` (still useful), `delete` (finished or unused) or `ask` (only the human can tell). Pass on `why` and `if_deleted`.
    `local_folders` from `projects` are old folders without a remote: the human's own data, possibly the only copy. Show them, never delete them yourself.
    `not_measured` entries with a `rule` were not looked at; whether there is anything to delete is not known.
-   Only the verdict is advice. `status.state: unblocked` means that nothing stands in the way of deleting, not that it should be deleted: most unblocked items are `keep`. Report `summary.by_outlook.delete` as what can be freed, not `rebuildable_unblocked` or `unblocked`.
+   Only the verdict is advice. `status.state: unblocked` only means readable, not protected and not known to be in use: such items are often `keep`, and `apply` may still refuse them. Report `summary.by_outlook.delete` as what can be freed, not `rebuildable_unblocked` or `unblocked`.
    `projects` has two ages: `idle_days` (the project changed; `--min-idle-days` filters on it) and `artifact_unused_days` (its build output was read, written or linked). The lower one counts.
    Then explain each group in plain words:
    - `unblocked`, `login_risk: none`, `regenerable: true`: rebuilt automatically if deleted.
