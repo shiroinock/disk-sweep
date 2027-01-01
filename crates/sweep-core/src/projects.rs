@@ -332,7 +332,7 @@ fn users_of(scope: &Scope, artifact: &Path, running: Option<&[PathBuf]>) -> Vec<
 fn status(scope: &Scope, artifact: &Path, running: Option<&[PathBuf]>) -> CandidateStatus {
     let users = users_of(scope, artifact, running);
     if users.is_empty() {
-        CandidateStatus::Ready
+        CandidateStatus::Unblocked
     } else {
         CandidateStatus::BlockedRunning { apps: users }
     }
@@ -378,7 +378,7 @@ fn describe(
             login_risk: LoginRisk::None,
             regenerable: true,
             action: Action::Delete,
-            status: CandidateStatus::Ready,
+            status: CandidateStatus::Unblocked,
             note: None,
             outlook: None,
             home: home.to_path_buf(),
@@ -460,7 +460,8 @@ fn judge_with(
             a.git_files = git::files_in(guard, &a.candidate.path);
         }
         let facts = ProjectFacts {
-            unused_days: a.idle_days.min(a.artifact_unused_days.unwrap_or(u64::MAX)),
+            idle_days: a.idle_days,
+            artifact_unused_days: a.artifact_unused_days,
             stale_days,
             unmeasured: if a.other_filesystem {
                 Some(outlook::OTHER_FILESYSTEM)
@@ -876,7 +877,7 @@ mod tests {
             assert!(maven.artifacts.contains(&"target"));
             assert_ne!(
                 status(&scope(&target), &target, Some(&[])),
-                CandidateStatus::Ready
+                CandidateStatus::Unblocked
             );
         }
         std::fs::remove_dir_all(&d).unwrap();

@@ -456,7 +456,7 @@ fn walk(path: &Path, depth_left: usize, ctx: &Ctx, force_fresh: bool) -> Walked 
             t.used.fetch_max(used, Ordering::Relaxed);
             t.modified.fetch_max(meta.mtime(), Ordering::Relaxed);
         }
-        if meta.nlink() > 1 && !ctx.seen_inodes.lock().unwrap().insert(id, ctime).is_none() {
+        if meta.nlink() > 1 && ctx.seen_inodes.lock().unwrap().insert(id, ctime).is_some() {
             return Walked {
                 node: leaf(path, 0, 0),
                 top_files: vec![],

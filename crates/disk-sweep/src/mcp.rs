@@ -88,12 +88,12 @@ pub(crate) fn tools(allow_apply: bool) -> Value {
     let mut list = vec![
         json!({"name": "overview", "description": "Volume capacity, a size tree of the data volume, unreadable locations with hints, APFS snapshots, and the gap between used and measured space.", "inputSchema": schema(scan_props, &[]), "annotations": {"readOnlyHint": true}}),
         json!({"name": "scan", "description": "Size tree of one directory plus its largest files. Uses a persistent index (FSEvents on macOS) so repeat scans are fast.", "inputSchema": schema(scan_with_path, &["path"]), "annotations": {"readOnlyHint": true}}),
-        json!({"name": "candidates", "description": "Known removable locations (caches, package caches, build outputs, VM images, protected profiles) with size, login risk, regenerability, whether a related app is running, and an outlook: keep, delete or ask, with the reason.", "inputSchema": schema({
+        json!({"name": "candidates", "description": "Known removable locations (caches, package caches, build outputs, VM images, protected profiles) with size, login risk, regenerability, whether a related app is running, and an outlook: keep, delete or ask, with the reason. Go by `outlook.verdict`: `status.state` `unblocked` only means that nothing stands in the way of deleting.", "inputSchema": schema({
             let mut p = target_props.clone(); p["min_mb"] = json!({"type": "integer", "description": "Hide items smaller than this (default 1)."}); p
         }, &[]), "annotations": {"readOnlyHint": true}}),
-        json!({"name": "projects", "description": "Build artifacts (node_modules, target, .venv, ...) in project folders, with days since the project was last touched and an outlook: keep, delete or ask, with the reason. `local_folders` lists old folders without a remote; they are the human's data and never part of a plan.", "inputSchema": schema(json!({
+        json!({"name": "projects", "description": "Build artifacts (node_modules, target, .venv, ...) in project folders, with days since the project changed (`idle_days`) and since its build output was used (`artifact_unused_days`), and an outlook: keep, delete or ask, with the reason. Go by `outlook.verdict`: `status.state` `unblocked` only means that nothing stands in the way of deleting. `local_folders` lists old folders without a remote; they are the human's data and never part of a plan.", "inputSchema": schema(json!({
             "root": {"type": "string", "description": "Where to search (default: home)."},
-            "max_depth": {"type": "integer"}, "min_idle_days": {"type": "integer"},
+            "max_depth": {"type": "integer"}, "min_idle_days": {"type": "integer", "description": "Only projects with at least this many `idle_days`. Their build output may have been used since."},
             "merged_only": {"type": "boolean", "description": "Only clean checkouts whose branch was merged into origin's default branch. The rest is listed in `excluded` with the reason in git.state."},
             "ask_host": {"type": "boolean", "description": ASK_HOST},
             "min_mb": {"type": "integer"},

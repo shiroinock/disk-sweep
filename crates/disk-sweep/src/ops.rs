@@ -192,6 +192,19 @@ fn by_outlook<'a>(list: impl Iterator<Item = &'a sweep_core::Candidate>) -> Valu
     json!({ "delete": human(delete), "keep": human(keep), "ask": human(ask) })
 }
 
+/// Explains the fields that are easily taken for something else, in JSON and for humans alike.
+fn notes(projects: bool) -> Value {
+    let mut v = json!({
+        "verdict": "`outlook.verdict` is the advice: `delete` (finished or unused), `keep` (still useful) or `ask` (only the human can tell). Without --rule or --path, `plan` takes only `delete`.",
+        "state": "`status.state` only says whether something stands in the way of deleting. `unblocked` means that nothing does, not that it should be deleted.",
+    });
+    if projects {
+        v["idle_days"] = json!("`idle_days`: days since the project itself changed (files at its top level, or its git index). This is what --min-idle-days filters on.");
+        v["artifact_unused_days"] = json!("`artifact_unused_days`: days since any file in the build output was read, written or linked. It can be much lower than `idle_days`; the lower of the two decides whether something counts as unused.");
+    }
+    v
+}
+
 pub fn candidates(p: &dyn Platform, t: &TargetArgs, min_bytes: u64) -> Result<Value> {
     let guard = guard(p, &t.homes(p), t.include_protected);
     let (eval, homes) = evaluate(&guard, p, t)?;
@@ -203,19 +216,20 @@ pub fn candidates(p: &dyn Platform, t: &TargetArgs, min_bytes: u64) -> Result<Va
     let sum = |f: &dyn Fn(&&sweep_core::Candidate) -> bool| {
         list.iter().filter(|c| f(c)).map(|c| c.bytes).sum::<u64>()
     };
-    let ready = sum(&|c| {
-        c.status == CandidateStatus::Ready && c.login_risk == LoginRisk::None && c.regenerable
+    let rebuildable = sum(&|c| {
+        c.status == CandidateStatus::Unblocked && c.login_risk == LoginRisk::None && c.regenerable
     });
     let blocked = sum(&|c| matches!(c.status, CandidateStatus::BlockedRunning { .. }));
-    let non_regen = sum(&|c| c.status == CandidateStatus::Ready && !c.regenerable);
+    let non_regen = sum(&|c| c.status == CandidateStatus::Unblocked && !c.regenerable);
     let v = json!({
         "homes": homes,
         "summary": {
-            "safe_ready": human(ready),
+            "by_outlook": by_outlook(list.iter().copied()),
+            "rebuildable_unblocked": human(rebuildable),
             "blocked_by_running_apps": human(blocked),
             "needs_decision_not_regenerable": human(non_regen),
-            "by_outlook": by_outlook(list.iter().copied()),
         },
+        "notes": notes(false),
         "candidates": list.iter().map(|c| {
             let mut v = serde_json::to_value(c).unwrap();
             v["size"] = json!(human(c.bytes));
@@ -288,18 +302,19 @@ pub fn projects(p: &dyn Platform, a: &ProjectArgs) -> Result<Value> {
     let with = |f: fn(&CandidateStatus) -> bool| -> Vec<_> {
         found.iter().filter(|p| f(&p.candidate.status)).collect()
     };
-    let ready = with(|s| *s == CandidateStatus::Ready);
+    let unblocked = with(|s| *s == CandidateStatus::Unblocked);
     let blocked = with(|s| matches!(s, CandidateStatus::BlockedRunning { .. }));
     let sum =
         |v: &[&projects::ProjectArtifact]| -> u64 { v.iter().map(|p| p.candidate.bytes).sum() };
     let v = json!({
         "root": root,
         "summary": {
-            "total": human(sum(&ready)),
-            "count": ready.len(),
-            "blocked_by_running_apps": human(sum(&blocked)),
             "by_outlook": by_outlook(found.iter().map(|p| &p.candidate)),
+            "unblocked": human(sum(&unblocked)),
+            "unblocked_count": unblocked.len(),
+            "blocked_by_running_apps": human(sum(&blocked)),
         },
+        "notes": notes(true),
         "artifacts": found.iter().map(|a| {
             let mut v = serde_json::to_value(a).unwrap();
             v["size"] = json!(human(a.candidate.bytes));
@@ -533,18 +548,36 @@ pub fn list_rules(p: &dyn Platform, t: &TargetArgs) -> Result<Value> {
     Ok(serde_json::to_value(rules)?)
 }
 
-fn outlook_line(c: &Value) -> String {
-    let Some(o) = c.get("outlook") else {
-        return String::new();
-    };
-    let field = |k: &str| o[k].as_str().unwrap_or("");
-    format!(
-        "{:>9}  {}: {}. {}\n",
-        "",
-        field("verdict"),
-        field("why"),
-        field("if_deleted")
-    )
+/// Starts with the verdict. What else there is to say about the status comes last, and only if
+/// something is in the way.
+fn item_lines(size: &Value, c: &Value) -> String {
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let o = &c["outlook"];
+    let mut s = format!(
+        "{:>9}  {:<6}  {}",
+        text(size),
+        o["verdict"].as_str().unwrap_or("ask"),
+        text(&c["path"])
+    );
+    if let Some(rule) = c["rule_id"].as_str() {
+        s.push_str(&format!("  [{rule}]"));
+    }
+    if let Some(state) = c["status"]["state"].as_str().filter(|s| *s != "unblocked") {
+        s.push_str(&format!("  {state}"));
+    }
+    if let Some(risk) = c["login_risk"].as_str().filter(|r| *r != "none") {
+        s.push_str(&format!("  sign-in risk: {risk}"));
+    }
+    s.push('\n');
+    if o.is_object() {
+        s.push_str(&format!(
+            "{:>9}  {}. {}\n",
+            "",
+            text(&o["why"]),
+            text(&o["if_deleted"])
+        ));
+    }
+    s
 }
 
 /// Compact text for humans; JSON stays the primary format.
@@ -568,23 +601,17 @@ pub fn render_human(v: &Value) -> String {
             serde_json::to_string_pretty(sum).unwrap_or_default()
         ));
     }
+    if let Some(notes) = v.get("notes").and_then(|n| n.as_object()) {
+        for n in notes.values().filter_map(|n| n.as_str()) {
+            s.push_str(&format!("note: {n}\n"));
+        }
+        s.push('\n');
+    }
     for key in ["candidates", "artifacts"] {
         if let Some(arr) = v.get(key).and_then(|a| a.as_array()) {
             for outer in arr {
                 let c = outer.get("candidate").unwrap_or(outer);
-                let state = c
-                    .pointer("/status/state")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                s.push_str(&format!(
-                    "{:>9}  {:<16} {:<8} {}  [{}]\n",
-                    outer.get("size").and_then(|x| x.as_str()).unwrap_or(""),
-                    state,
-                    c.get("login_risk").and_then(|x| x.as_str()).unwrap_or(""),
-                    c.get("path").and_then(|x| x.as_str()).unwrap_or(""),
-                    c.get("rule_id").and_then(|x| x.as_str()).unwrap_or(""),
-                ));
-                s.push_str(&outlook_line(c));
+                s.push_str(&item_lines(&outer["size"], c));
             }
         }
     }
@@ -622,12 +649,7 @@ pub fn render_human(v: &Value) -> String {
             s.push_str("\nold folders without a remote (yours to decide, never planned):\n");
         }
         for c in arr {
-            s.push_str(&format!(
-                "{:>9}  {}\n{}",
-                c["size"].as_str().unwrap_or(""),
-                c["path"].as_str().unwrap_or(""),
-                outlook_line(c),
-            ));
+            s.push_str(&item_lines(&c["size"], c));
         }
     }
     if let Some(arr) = v.get("unmeasured").and_then(|a| a.as_array()) {

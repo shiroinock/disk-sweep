@@ -49,7 +49,7 @@ pub struct PlanItem {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Selection {
-    /// Rule IDs to include. Empty with no paths means every ready candidate whose
+    /// Rule IDs to include. Empty with no paths means every unblocked candidate whose
     /// outlook is `delete`.
     #[serde(default)]
     pub rule_ids: Vec<String>,
@@ -91,7 +91,7 @@ fn is_project(rule_id: &str) -> bool {
 
 /// Whether the selection covers `c` and nothing forbids deleting it, whatever its outlook.
 pub fn eligible(c: &Candidate, s: &Selection) -> bool {
-    if c.status != CandidateStatus::Ready
+    if c.status != CandidateStatus::Unblocked
         || c.action == Action::Keep
         || c.login_risk > s.max_login_risk
         || c.bytes < s.min_bytes
@@ -295,7 +295,7 @@ pub fn apply(
             skip(&mut rep, "no longer matched by its rule".into());
             continue;
         };
-        if c.status != CandidateStatus::Ready {
+        if c.status != CandidateStatus::Unblocked {
             skip(&mut rep, format!("status is now {:?}", c.status));
             continue;
         }
@@ -424,8 +424,8 @@ mod tests {
         }
         let eval = Evaluation {
             candidates: vec![
-                cand(&d.join("a"), LoginRisk::None, CandidateStatus::Ready),
-                cand(&d.join("b"), LoginRisk::High, CandidateStatus::Ready),
+                cand(&d.join("a"), LoginRisk::None, CandidateStatus::Unblocked),
+                cand(&d.join("b"), LoginRisk::High, CandidateStatus::Unblocked),
                 cand(
                     &d.join("c"),
                     LoginRisk::None,
@@ -513,7 +513,7 @@ mod tests {
             let mut c = cand(
                 Path::new("/w/a/target"),
                 LoginRisk::None,
-                CandidateStatus::Ready,
+                CandidateStatus::Unblocked,
             );
             c.rule_id = rule.into();
             c.outlook = verdict.map(|verdict| crate::outlook::Outlook {
@@ -687,7 +687,7 @@ mod tests {
             candidates: vec![cand(
                 &d.join("cache"),
                 LoginRisk::None,
-                CandidateStatus::Ready,
+                CandidateStatus::Unblocked,
             )],
             protected: vec![],
         };
@@ -725,7 +725,7 @@ mod tests {
             candidates: vec![cand(
                 &d.join("cache"),
                 LoginRisk::None,
-                CandidateStatus::Ready,
+                CandidateStatus::Unblocked,
             )],
             protected: vec![],
         };
@@ -754,7 +754,7 @@ mod tests {
     fn apply_leaves_other_file_systems_alone() {
         use crate::scan::tests::{with_mount_inside, Mounted};
         let eval = |path: &Path| Evaluation {
-            candidates: vec![cand(path, LoginRisk::None, CandidateStatus::Ready)],
+            candidates: vec![cand(path, LoginRisk::None, CandidateStatus::Unblocked)],
             protected: vec![],
         };
         // Only a dry run.
