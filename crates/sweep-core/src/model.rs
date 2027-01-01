@@ -103,7 +103,7 @@ pub enum Action {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum CandidateStatus {
-    /// Readable, not protected and not known to be in use. Whether to delete it is up to the
+    /// None of the others was found. Whether to delete it is up to the
     /// outlook, and `apply` has more reasons to refuse.
     #[serde(alias = "ready")]
     Unblocked,

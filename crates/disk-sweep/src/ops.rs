@@ -196,7 +196,7 @@ fn by_outlook<'a>(list: impl Iterator<Item = &'a sweep_core::Candidate>) -> Valu
 fn notes(projects: bool) -> Value {
     let mut v = json!({
         "verdict": "`outlook.verdict` is the advice: `delete` (finished or unused), `keep` (still useful) or `ask` (only the human can tell). Without --rule or --path, `plan` takes only `delete`.",
-        "state": "`status.state` is not advice. `unblocked` only means readable, not protected and not known to be in use: it may still be worth keeping, and `apply` may still refuse it, for instance because there is a git repository inside.",
+        "state": "`status.state` is not advice. `unblocked` only means that none of the other states (`blocked_running`, `protected`, `unreadable`) was found. It may still be worth keeping, and `apply` may still refuse it.",
     });
     if projects {
         v["idle_days"] = json!("`idle_days`: in `artifacts`, days since the project itself changed (entries at its top level, or its git index); this is what --min-idle-days filters on. In `local_folders`, days since any file in the folder changed.");
